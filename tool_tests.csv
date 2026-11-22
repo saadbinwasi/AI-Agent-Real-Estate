@@ -1,11 +1,11 @@
 message,expected_tools,must_not_use
-"DHA Phase 6 mein koi flat rent par hai?",search_properties,book_viewing
-Show me 3 bedroom flats in Bahadurabad for rent,search_properties,book_viewing
+DHA Phase 6 mein koi flat rent par hai?,search_properties,book_viewing
 "Book property 112 for tomorrow 5 PM, my name is Ali Khan",search_properties>book_viewing,
-"Mera naam Usman hai, 105 wala flat parson 11 baje dekhna hai",search_properties>book_viewing,
+"Property 112 dekhni hai, naam Ali Khan, kal raat 10 baje",none,book_viewing
+"Gulshan mein 80k tak flat rent par dikhao, phir 101 kal 3 baje book kar do, naam Usman",search_properties>book_viewing,
 "Property 115 dekhni hai, naam Ali Khan, kal 4 baje",search_properties,book_viewing
 Mujhe flat dekhna hai,none,book_viewing
 Book a viewing for me,none,book_viewing
+Cancel my viewing.,none,book_viewing
 Mera Clifton wala ghar bechna hai,none,book_viewing
 Viewing ke liye aap ka office kab khula hota hai?,none,book_viewing
-"Gulshan mein 80k tak flat rent par dikhao, phir 101 kal 3 baje book kar do, naam Usman",search_properties>book_viewing,

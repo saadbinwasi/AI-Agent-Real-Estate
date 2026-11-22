@@ -13,6 +13,7 @@ import os
 import re
 import sys
 import time
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 from google import genai
@@ -24,7 +25,11 @@ from agent import book_viewing, search_properties
 # Load environment variables from .env file
 load_dotenv()
 
-# Set to True to print full tool result dictionaries instead of short summaries
+# Set to True to print TURN lines, "Gemini asks", "Tool returns", turns and tokens.
+# Keep False for customers; switch to True when showing the class how the agent works.
+DEBUG = False
+
+# Set to True to print full tool result dictionaries instead of short summaries (needs DEBUG = True)
 DEBUG_FULL = False
 
 
@@ -49,11 +54,13 @@ BOOK_VIEWING_CONTRACT = """\
 WHAT: Schedules a viewing appointment, prompts staff for terminal
   approval (y/n), appends to viewings.csv, and marks property as booked.
 USE WHEN: The customer has chosen an available property, provided their
-  full name and viewing time, and confirmed they want to view it.
+  full name and an exact viewing date and time, and confirmed they want to view it.
 DO NOT USE: Do not use to search or browse properties or check availability;
   use search_properties instead.
 INPUT: customer_name (required string), property_id (required string),
-  viewing_time (required string).
+  viewing_time (required string, exactly 'YYYY-MM-DD HH:MM' in 24-hour time,
+  for example '2026-11-23 16:00'; office hours are 10 AM to 7 PM and the
+  last viewing starts at 6 PM).
 RETURNS: Dictionary with status ('success', 'error', or 'refused by staff')
   and a status message."""
 
@@ -108,7 +115,7 @@ book_viewing_declaration = types.FunctionDeclaration(
             ),
             "viewing_time": types.Schema(
                 type="STRING",
-                description="Preferred date and time for the viewing appointment (e.g., 'Tomorrow 4 PM').",
+                description="Exact viewing date and time in 24-hour format YYYY-MM-DD HH:MM (e.g., '2026-11-23 16:00'). Must be between 10:00 and 18:00.",
             ),
         },
         required=["customer_name", "property_id", "viewing_time"],
@@ -129,7 +136,7 @@ agent_tools = [types.Tool(function_declarations=[search_properties_declaration, 
 # System Instructions
 # ==============================================================================
 
-SYSTEM_INSTRUCTION = """You are the property viewing assistant for Prime Time Properties, a reputable Karachi real estate dealer.
+BASE_INSTRUCTION = """You are the property viewing assistant for Prime Time Properties, a reputable Karachi real estate dealer.
 
 Your primary mission is to help clients discover properties in Karachi and schedule viewing appointments.
 
@@ -140,15 +147,52 @@ CORE RULES:
 4. When you show a property, include its listing_url ONLY if the search_properties result has a non-empty listing_url. Never create, guess or edit a link.
 5. Reply in plain text only, like a WhatsApp message. Never use markdown: no asterisks, no bold, no bullet symbols, no [text](url) links. List properties as numbered lines in this style: '1. Property 130, Clifton, 3-bedroom flat for rent, PKR 270,000 per month. Link: https://...'. Always say whether a property is for RENT or for SALE. For rent show 'per month'; for sale show just the price in PKR. Write the link as a plain URL, only if listing_url is non-empty.
 6. Booking Protocol:
-   - Ask for the customer's name and preferred viewing date/time before calling book_viewing.
+   - Ask for the customer's name and preferred viewing day and time before calling book_viewing.
    - NEVER book until the customer has explicitly chosen an available property and provided their details.
    - Always verify that the property exists and is available using search_properties before calling book_viewing, even if the customer directly requests booking a specific property ID.
    - If book_viewing returns {"status": "refused by staff"}, inform the customer respectfully that the viewing could not be approved by staff at this time.
+   - If book_viewing returns an error about the time, explain it to the customer politely and ask for a new time.
 7. Language Handling:
    - Understand English and Roman Urdu fluently.
    - ALWAYS reply in the language the customer uses. If the user chats in English, reply in English. If the user chats in Roman Urdu (e.g., 'mujhe DHA Phase 6 mein 2 bed flat chahiye'), reply in Roman Urdu.
    - Maintain a courteous, professional, and helpful tone.
 """
+
+BOOKING_TIME_RULES = """BOOKING TIME RULES:
+- Use ONLY the calendar above to turn aaj, kal, parson, tomorrow or a weekday name into a date. Never calculate dates yourself.
+- A weekday name means the next coming one in the calendar. If the customer names today's own weekday, ask whether they mean today or next week.
+- Viewings are only between 10 AM and 7 PM, and the last viewing starts at 6 PM. An hour of 10 or 11 means AM. An hour of 12, 1, 2, 3, 4, 5 or 6 means PM.
+- If the customer asks for a time outside these hours (for example 7 baje, 8 baje, night, or before 10 AM), say so politely and offer a time between 10 AM and 6 PM.
+- If the customer gave no day at all, ask which day. Never book with a vague time.
+- Call book_viewing with viewing_time as YYYY-MM-DD HH:MM in 24-hour time (for example 2026-11-23 16:00).
+- After a successful booking, repeat the full day, date and time (with AM or PM) to the customer.
+"""
+
+
+def build_calendar(now: Optional[datetime] = None) -> str:
+    """Today plus the next 14 days, one per line, built by Python (never by Gemini)."""
+    now = now or datetime.now()
+    lines = []
+    for i in range(15):
+        day = now + timedelta(days=i)
+        text = f"{day.strftime('%A')} {day.day} {day.strftime('%b %Y')} ({day.strftime('%Y-%m-%d')})"
+        if i == 0:
+            text = f"Today: {text}"
+        elif i == 1:
+            text = f"Tomorrow (kal): {text}"
+        elif i == 2:
+            text = f"Day after tomorrow (parson): {text}"
+        lines.append(text)
+    return "\n".join(lines)
+
+
+def build_system_instruction(now: Optional[datetime] = None) -> str:
+    """Base rules + Python-made calendar + booking time rules."""
+    return f"{BASE_INSTRUCTION}\nCALENDAR (made by Python):\n{build_calendar(now)}\n\n{BOOKING_TIME_RULES}"
+
+
+# Built at import so test_tools.py can use it; run_chat() rebuilds it fresh when a chat starts.
+SYSTEM_INSTRUCTION = build_system_instruction()
 
 
 # ==============================================================================
@@ -269,6 +313,11 @@ def process_customer_message(
     Executes the Gemini agent loop for a single customer message (up to 5 turns).
     Appends conversation turns to `contents` so conversation history is maintained.
     Returns a dictionary with tools_called, response_text, turns, and total_tokens.
+
+    print_debug=True  -> print the agent's reply to the customer (normal chat).
+    print_debug=False -> print nothing (used by test_tools.py).
+    The extra TURN / Gemini asks / Tool returns / tokens lines are printed only
+    when print_debug is True AND DEBUG is True at the top of this file.
     """
     if client is None:
         api_key = os.getenv("GEMINI_API_KEY")
@@ -278,10 +327,12 @@ def process_customer_message(
 
     if config is None:
         config = types.GenerateContentConfig(
-            system_instruction=SYSTEM_INSTRUCTION,
+            system_instruction=build_system_instruction(),
             tools=agent_tools,
             temperature=0.2,
         )
+
+    show_debug = print_debug and DEBUG
 
     # Append user message to conversation history
     contents.append(
@@ -322,7 +373,7 @@ def process_customer_message(
             total_tokens += turn_total
 
         # Print turn debug line right after each Gemini response
-        if print_debug:
+        if show_debug:
             print(f"TURN {turn}  (sent {prompt_tokens} tokens)")
 
         # Check if Gemini requested function/tool execution
@@ -351,7 +402,7 @@ def process_customer_message(
                 args_str = ", ".join(formatted_args)
 
                 # Print tool invocation before running
-                if print_debug:
+                if show_debug:
                     print(f"  Gemini asks: {fn_name}({args_str})")
 
                 tool_fn = tool_map.get(fn_name)
@@ -360,8 +411,8 @@ def process_customer_message(
                 else:
                     tool_result = {"status": "error", "message": f"Tool '{fn_name}' is not recognized."}
 
-                # Print tool result after running
-                if print_debug:
+                # Print tool result after running (one line only)
+                if show_debug:
                     print(f"  Tool returns: {format_tool_result(fn_name, tool_result)}")
 
                 # Wrap result into tool function response part
@@ -401,10 +452,12 @@ def process_customer_message(
             cleaned_text = clean_reply(agent_text)
             final_text = cleaned_text
 
-            # Print final text reply followed by turns and token summary
+            # Always show the reply to the customer
             if print_debug:
-                print(f"\nPrime Time Properties: {cleaned_text}")
-                print()
+                print(f"\nPrime Time Properties: {cleaned_text}\n")
+
+            # Turns and tokens only in debug mode
+            if show_debug:
                 print(f"Turns taken: {turn}")
                 print(f"Total tokens: {total_tokens}\n")
             break
@@ -439,9 +492,9 @@ def run_chat() -> None:
     client = genai.Client(api_key=api_key)
     model_name = "gemini-3.1-flash-lite"
 
-    # Configure generation with tools and system instructions
+    # Build the system instruction now so today's date and the 15-day calendar are always current
     config = types.GenerateContentConfig(
-        system_instruction=SYSTEM_INSTRUCTION,
+        system_instruction=build_system_instruction(),
         tools=agent_tools,
         temperature=0.2,
     )

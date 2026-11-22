@@ -11,7 +11,7 @@ This file holds ONLY:
 import csv
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 # Base directory for resolving file paths reliably
 BASE_DIR = Path(__file__).resolve().parent
@@ -20,6 +20,56 @@ VIEWINGS_CSV = BASE_DIR / "viewings.csv"
 
 # Price tolerance range for finding similar properties (20% above or below)
 SIMILAR_PRICE_RANGE = 0.20
+
+# Office hours are 10 AM to 7 PM and a viewing takes about one hour,
+# so the earliest viewing starts at 10:00 and the latest starts at 18:00 (6 PM).
+VIEWING_FIRST_START = "10:00"
+VIEWING_LAST_START = "18:00"
+VIEWING_TIME_FORMAT = "%Y-%m-%d %H:%M"
+
+
+# ==============================================================================
+# Viewing Time Helpers
+# ==============================================================================
+
+def format_viewing_time(dt: datetime) -> str:
+    """Readable text saved in viewings.csv and shown to staff, e.g. 'Mon 23 Nov 2026 - 4:00 PM'."""
+    hour12 = dt.hour % 12 or 12
+    am_pm = "AM" if dt.hour < 12 else "PM"
+    return f"{dt.strftime('%a')} {dt.day} {dt.strftime('%b %Y')} - {hour12}:{dt.minute:02d} {am_pm}"
+
+
+def make_property_name(prop: Dict[str, Any]) -> str:
+    """Readable property name built from properties.csv, e.g. 'DHA Phase 6 - 2 Bed Flat (Rent)'."""
+    return f"{prop['area']} - {prop['bedrooms']} Bed {str(prop['type']).title()} ({str(prop['listing']).title()})"
+
+
+def validate_viewing_time(viewing_time: str) -> Tuple[Optional[datetime], Optional[str]]:
+    """
+    Checks viewing_time is exactly 'YYYY-MM-DD HH:MM' (24-hour), not in the past,
+    and inside office viewing hours. Returns (datetime, None) if valid,
+    or (None, error_message) if not.
+    """
+    try:
+        dt = datetime.strptime(str(viewing_time).strip(), VIEWING_TIME_FORMAT)
+    except ValueError:
+        return None, (
+            "viewing_time must be exactly YYYY-MM-DD HH:MM in 24-hour time, for example "
+            "2026-11-23 16:00. Ask the customer for the exact date and the time (AM or PM)."
+        )
+
+    if dt <= datetime.now():
+        return None, "That date and time has already passed. Ask the customer for a future date and time."
+
+    first = datetime.strptime(VIEWING_FIRST_START, "%H:%M").time()
+    last = datetime.strptime(VIEWING_LAST_START, "%H:%M").time()
+    if not (first <= dt.time() <= last):
+        return None, (
+            "Viewings run from 10 AM to 7 PM and the last viewing starts at 6 PM. "
+            "Offer the customer a time between 10 AM and 6 PM."
+        )
+
+    return dt, None
 
 
 # ==============================================================================
@@ -77,7 +127,7 @@ def save_properties(properties: List[Dict[str, Any]]) -> None:
             })
 
 
-def append_viewing(customer_name: str, property_id: str, viewing_time: str) -> None:
+def append_viewing(customer_name: str, property_id: str, property_name: str, viewing_time: str) -> None:
     """
     Append a new booking record to viewings.csv with a timestamp.
     Creates the CSV file with headers if it does not already exist.
@@ -88,8 +138,8 @@ def append_viewing(customer_name: str, property_id: str, viewing_time: str) -> N
     with open(VIEWINGS_CSV, mode="a", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
         if not file_exists or VIEWINGS_CSV.stat().st_size == 0:
-            writer.writerow(["customer_name", "property_id", "viewing_time", "booked_at"])
-        writer.writerow([customer_name.strip(), str(property_id).strip(), viewing_time.strip(), booked_at])
+            writer.writerow(["customer_name", "property_id", "property_name", "viewing_time", "booked_at"])
+        writer.writerow([customer_name.strip(), str(property_id).strip(), property_name, viewing_time.strip(), booked_at])
 
 
 # ==============================================================================
@@ -237,7 +287,8 @@ def book_viewing(
 ) -> Dict[str, Any]:
     """
     Schedules an in-person property viewing appointment.
-    Validates all inputs, ensures the property exists and is available,
+    Validates all inputs (including the fixed viewing time format and office hours),
+    ensures the property exists and is available,
     prompts a human staff member in the terminal for approval (y/n),
     appends the viewing to viewings.csv, and marks the property as 'booked'
     in properties.csv.
@@ -264,6 +315,12 @@ def book_viewing(
                 "status": "error",
                 "message": "Viewing time is missing. Please provide a preferred date and time for the viewing.",
             }
+
+        # Check 3b: Fixed format, not in the past, inside office hours
+        viewing_dt, time_error = validate_viewing_time(viewing_time)
+        if time_error:
+            return {"status": "error", "message": time_error}
+        viewing_time_readable = format_viewing_time(viewing_dt)
 
         # Check 4: Verify property existence in properties.csv
         properties = load_properties()
@@ -297,8 +354,8 @@ def book_viewing(
         print("\n" + "=" * 55)
         print(">>> STAFF APPROVAL REQUIRED FOR PROPERTY VIEWING <<<")
         print(f"Customer Name : {customer_name.strip()}")
-        print(f"Property ID   : {target_property['property_id']} ({target_property['area']}, {target_property['type']}, {target_property['bedrooms']} Bed, {price_display})")
-        print(f"Viewing Time  : {viewing_time.strip()}")
+        print(f"Property      : {target_property['property_id']} - {make_property_name(target_property)}, {price_display}")
+        print(f"Viewing Time  : {viewing_time_readable}")
         print("=" * 55)
 
         try:
@@ -317,14 +374,19 @@ def book_viewing(
         target_property["status"] = "booked"
         save_properties(properties)
 
-        # Check 8: Add viewing record to viewings.csv
-        append_viewing(customer_name, str(target_property["property_id"]), viewing_time)
+        # Check 8: Add viewing record to viewings.csv (readable fixed format, with property name)
+        append_viewing(
+            customer_name,
+            str(target_property["property_id"]),
+            make_property_name(target_property),
+            viewing_time_readable,
+        )
 
         return {
             "status": "success",
             "message": (
                 f"Viewing confirmed for {customer_name.strip()} for Property ID "
-                f"{target_property['property_id']} at {viewing_time.strip()}."
+                f"{target_property['property_id']} on {viewing_time_readable}."
             ),
             "property_details": target_property,
         }
