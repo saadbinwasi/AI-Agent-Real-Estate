@@ -9,7 +9,7 @@ This file holds ONLY:
 """
 
 import csv
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -17,6 +17,10 @@ from typing import Any, Dict, List, Optional, Tuple
 BASE_DIR = Path(__file__).resolve().parent
 PROPERTIES_CSV = BASE_DIR / "properties.csv"
 VIEWINGS_CSV = BASE_DIR / "viewings.csv"
+VIEWINGS_OLD_CSV = BASE_DIR / "viewings_old.csv"
+AGENTS_CSV = BASE_DIR / "agents.csv"
+AGENT_SLOTS_CSV = BASE_DIR / "agent_slots.csv"
+STAFF_ALERTS_LOG = BASE_DIR / "staff_alerts.log"
 
 # Price tolerance range for finding similar properties (20% above or below)
 SIMILAR_PRICE_RANGE = 0.20
@@ -26,6 +30,12 @@ SIMILAR_PRICE_RANGE = 0.20
 VIEWING_FIRST_START = "10:00"
 VIEWING_LAST_START = "18:00"
 VIEWING_TIME_FORMAT = "%Y-%m-%d %H:%M"
+
+# Names Gemini sometimes makes up when the customer has not given a real name
+PLACEHOLDER_NAMES = {
+    "customer", "unknown", "user", "guest", "client", "name", "n/a", "na", "none",
+    "null", "test", "anonymous", "customer name", "your name", "unknown customer",
+}
 
 
 # ==============================================================================
@@ -127,19 +137,358 @@ def save_properties(properties: List[Dict[str, Any]]) -> None:
             })
 
 
-def append_viewing(customer_name: str, property_id: str, property_name: str, viewing_time: str) -> None:
+def notify_staff(text: str) -> None:
     """
-    Append a new booking record to viewings.csv with a timestamp.
-    Creates the CSV file with headers if it does not already exist.
+    Appends an alert line with timestamp to staff_alerts.log and prints nothing to console.
     """
-    file_exists = VIEWINGS_CSV.exists()
+    timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    with open(STAFF_ALERTS_LOG, mode="a", encoding="utf-8") as f:
+        f.write(f"[{timestamp}] {text}\n")
+
+
+def update_viewings_status(customer_name: str, property_id: str, old_status: str, new_status: str) -> bool:
+    """
+    Updates the latest matching row in viewings.csv from old_status to new_status.
+    """
+    if not VIEWINGS_CSV.exists():
+        return False
+    rows = []
+    with open(VIEWINGS_CSV, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        for r in reader:
+            rows.append(dict(r))
+
+    clean_name = customer_name.strip().lower()
+    clean_pid = str(property_id).strip()
+
+    # Search from the bottom to update the latest matching row
+    match_index = None
+    for i in range(len(rows) - 1, -1, -1):
+        r = rows[i]
+        if (
+            r.get("customer_name", "").strip().lower() == clean_name
+            and str(r.get("property_id", "")).strip() == clean_pid
+            and r.get("status", "").strip().lower() == old_status.lower()
+        ):
+            match_index = i
+            break
+
+    if match_index is not None:
+        rows[match_index]["status"] = new_status
+        with open(VIEWINGS_CSV, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            writer.writerows(rows)
+        return True
+    return False
+
+
+def append_viewing(
+    customer_name: str,
+    property_id: str,
+    property_name: str,
+    viewing_time: str,
+    agent_name: str,
+    status: str = "booked",
+) -> None:
+    """
+    Append a new booking record to viewings.csv with agent_name and status.
+    If viewings.csv has the old header, renames it to viewings_old.csv and starts fresh.
+    """
     booked_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    header = ["customer_name", "property_id", "property_name", "viewing_time", "booked_at", "agent_name", "status"]
+
+    # Check if viewings.csv exists and has the old header (without agent_name)
+    if VIEWINGS_CSV.exists() and VIEWINGS_CSV.stat().st_size > 0:
+        with open(VIEWINGS_CSV, mode="r", encoding="utf-8") as f:
+            first_line = f.readline().strip()
+        cols = [c.strip() for c in first_line.split(",")]
+        if "agent_name" not in cols:
+            # Rename existing viewings.csv to viewings_old.csv
+            if VIEWINGS_OLD_CSV.exists():
+                VIEWINGS_OLD_CSV.unlink()
+            VIEWINGS_CSV.rename(VIEWINGS_OLD_CSV)
+            with open(VIEWINGS_CSV, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.writer(f)
+                writer.writerow(header)
+
+    if not VIEWINGS_CSV.exists() or VIEWINGS_CSV.stat().st_size == 0:
+        with open(VIEWINGS_CSV, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(header)
 
     with open(VIEWINGS_CSV, mode="a", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        if not file_exists or VIEWINGS_CSV.stat().st_size == 0:
-            writer.writerow(["customer_name", "property_id", "property_name", "viewing_time", "booked_at"])
-        writer.writerow([customer_name.strip(), str(property_id).strip(), property_name, viewing_time.strip(), booked_at])
+        writer.writerow([
+            customer_name.strip(),
+            str(property_id).strip(),
+            property_name,
+            viewing_time.strip(),
+            booked_at,
+            agent_name.strip(),
+            status.strip(),
+        ])
+
+
+# ==============================================================================
+# Agent and Slot Helper Functions
+# ==============================================================================
+
+def load_agents() -> List[Dict[str, Any]]:
+    """
+    Read all agent records from agents.csv.
+    Contains agent_name, areas (semicolon-separated), and Mon..Sun weekly schedules.
+    """
+    if not AGENTS_CSV.exists():
+        raise FileNotFoundError(f"agents.csv not found at {AGENTS_CSV}")
+
+    agents = []
+    with open(AGENTS_CSV, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            agents.append(dict(row))
+    return agents
+
+
+def load_slots() -> List[Dict[str, str]]:
+    """
+    Read all hourly slots from agent_slots.csv.
+    Returns list of dicts with agent_name, date, day, time, status, customer_name, property_id, listing.
+    """
+    if not AGENT_SLOTS_CSV.exists():
+        return []
+
+    slots = []
+    with open(AGENT_SLOTS_CSV, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        for row in reader:
+            slots.append(dict(row))
+    return slots
+
+
+def save_slots(slots: List[Dict[str, str]]) -> None:
+    """
+    Save the list of slots back to agent_slots.csv.
+    Preserves all columns in the standard order.
+    """
+    fieldnames = ["agent_name", "date", "day", "time", "status", "customer_name", "property_id", "listing"]
+    with open(AGENT_SLOTS_CSV, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for s in slots:
+            writer.writerow({
+                "agent_name": s.get("agent_name", ""),
+                "date": s.get("date", ""),
+                "day": s.get("day", ""),
+                "time": s.get("time", ""),
+                "status": s.get("status", "free"),
+                "customer_name": s.get("customer_name", ""),
+                "property_id": s.get("property_id", ""),
+                "listing": s.get("listing", ""),
+            })
+
+
+def agent_for_area(area: str) -> Optional[str]:
+    """
+    Finds the first agent whose areas list contains the specified property area (case-insensitive).
+    """
+    agents = load_agents()
+    target_area = area.strip().lower()
+    for a in agents:
+        areas = [x.strip().lower() for x in a["areas"].split(";") if x.strip()]
+        if any(target_area == x or target_area in x or x in target_area for x in areas):
+            return a["agent_name"].strip()
+    return None
+
+
+def agents_for_area(area: str) -> List[str]:
+    """
+    Returns a list of agent names covering the specified property area (case-insensitive).
+    """
+    agents = load_agents()
+    target_area = area.strip().lower()
+    covering = []
+    for a in agents:
+        areas = [x.strip().lower() for x in a["areas"].split(";") if x.strip()]
+        if any(target_area == x or target_area in x or x in target_area for x in areas):
+            covering.append(a["agent_name"].strip())
+    return covering
+
+
+def combined_free_slots_for_area(area: str, date: str) -> List[str]:
+    """
+    Returns a sorted, deduplicated list of free slot labels across all agents covering the area on date.
+    No agent names are included.
+    """
+    agent_names = agents_for_area(area)
+    slots = load_slots()
+    date_clean = str(date).strip()
+
+    free_times = set()
+    for s in slots:
+        if (
+            s["date"].strip() == date_clean
+            and s["status"].strip().lower() == "free"
+            and any(s["agent_name"].strip().lower() == name.lower() for name in agent_names)
+        ):
+            free_times.add(s["time"].strip())
+
+    sorted_times = sorted(free_times)
+    return [format_slot_label(t) for t in sorted_times]
+
+
+def format_slot_label(time_str: str) -> str:
+    """
+    Formats a 24-hour hourly start time like '10:00' to 12-hour range '10:00 AM - 11:00 AM'.
+    """
+    dt = datetime.strptime(time_str.strip(), "%H:%M")
+    end_dt = dt + timedelta(hours=1)
+    start_h = dt.hour % 12 or 12
+    start_ampm = "AM" if dt.hour < 12 else "PM"
+    end_h = end_dt.hour % 12 or 12
+    end_ampm = "AM" if end_dt.hour < 12 else "PM"
+    return f"{start_h}:{dt.minute:02d} {start_ampm} - {end_h}:{end_dt.minute:02d} {end_ampm}"
+
+
+def free_slots_for(agent: str, date: str) -> List[str]:
+    """
+    Returns the free slot labels (e.g. '10:00 AM - 11:00 AM') for a given agent and date (YYYY-MM-DD).
+    """
+    slots = load_slots()
+    agent_clean = agent.strip().lower()
+    date_clean = str(date).strip()
+
+    free_labels = []
+    for s in slots:
+        if (
+            s["agent_name"].strip().lower() == agent_clean
+            and s["date"].strip() == date_clean
+            and s["status"].strip().lower() == "free"
+        ):
+            free_labels.append(format_slot_label(s["time"]))
+    return free_labels
+
+
+def ensure_slots(days_ahead: int = 14) -> None:
+    """
+    Generates missing dated slots in agent_slots.csv for today plus the next 14 days.
+    Never overwrites or deletes existing rows. Skips past times and 'off' days.
+    """
+    agents = load_agents()
+    existing_slots = load_slots() if AGENT_SLOTS_CSV.exists() else []
+
+    # Fast lookup for existing agent-date-time slots to prevent duplicate creation
+    existing_keys = {
+        (s["agent_name"].strip().lower(), s["date"].strip(), s["time"].strip())
+        for s in existing_slots
+    }
+
+    now = datetime.now()
+    today = now.date()
+    new_slots = []
+
+    # Loop through today and the next 'days_ahead' days
+    for i in range(days_ahead + 1):
+        current_date = today + timedelta(days=i)
+        date_str = current_date.strftime("%Y-%m-%d")
+        day_name = current_date.strftime("%a")  # Mon, Tue, Wed, etc.
+
+        for ag in agents:
+            agent_name = ag["agent_name"].strip()
+            sched = ag.get(day_name, "off").strip()
+            # Skip if agent is off on this day
+            if sched.lower() == "off" or "-" not in sched:
+                continue
+
+            try:
+                start_part, end_part = sched.split("-")
+                start_hour = int(start_part.split(":")[0])
+                end_hour = int(end_part.split(":")[0])
+            except (ValueError, IndexError):
+                continue
+
+            # Create an hourly slot for each hour in the working window
+            for h in range(start_hour, end_hour):
+                time_str = f"{h:02d}:00"
+                slot_dt = datetime(current_date.year, current_date.month, current_date.day, h, 0)
+                # Skip slots that have already passed today
+                if slot_dt <= now:
+                    continue
+
+                key = (agent_name.lower(), date_str, time_str)
+                if key not in existing_keys:
+                    new_slots.append({
+                        "agent_name": agent_name,
+                        "date": date_str,
+                        "day": day_name,
+                        "time": time_str,
+                        "status": "free",
+                        "customer_name": "",
+                        "property_id": "",
+                        "listing": "",
+                    })
+                    existing_keys.add(key)
+
+    if new_slots:
+        existing_slots.extend(new_slots)
+        save_slots(existing_slots)
+
+
+def build_slot_error(
+    requested_time: str,
+    reason: str,
+    date_str: str,
+    area: str,
+) -> Dict[str, Any]:
+    """
+    Shared error helper returned whenever a requested viewing slot is not available.
+    Never mentions agent names or whose slot is taken or free.
+    Returns combined free slots across all agents covering the area as numbered lines.
+    """
+    slots_today = combined_free_slots_for_area(area, date_str)
+    slots_text_blocks = []
+
+    if slots_today:
+        numbered = "\n".join(f"{i+1}. {s}" for i, s in enumerate(slots_today))
+        slots_text_blocks.append(f"Available slots on {date_str}:\n{numbered}")
+    else:
+        # If no free slot today, include next 2 days' free slots
+        try:
+            req_date = datetime.strptime(date_str, "%Y-%m-%d").date()
+        except ValueError:
+            req_date = datetime.now().date()
+
+        next_days_parts = []
+        for offset in (1, 2):
+            next_d = (req_date + timedelta(days=offset)).strftime("%Y-%m-%d")
+            next_slots = combined_free_slots_for_area(area, next_d)
+            if next_slots:
+                numbered = "\n".join(f"{i+1}. {s}" for i, s in enumerate(next_slots))
+                next_days_parts.append(f"Available slots on {next_d}:\n{numbered}")
+            else:
+                next_days_parts.append(f"No slots available on {next_d}.")
+        slots_text_blocks.append(
+            f"No slots available on {date_str}.\nAvailable slots for the next 2 days:\n"
+            + "\n".join(next_days_parts)
+        )
+
+    slots_content = "\n\n".join(slots_text_blocks)
+    instruction = "Say politely that this time is not available, show the numbered slots exactly as given, ask which one the customer prefers. Do not mention agents."
+    message = (
+        f"The requested viewing time '{requested_time}' is not available ({reason}).\n"
+        f"{slots_content}\n\n"
+        f"Instruction: {instruction}"
+    )
+
+    return {
+        "status": "error",
+        "requested_time": requested_time,
+        "reason": reason,
+        "free_slots": slots_content,
+        "instruction": instruction,
+        "message": message,
+    }
 
 
 # ==============================================================================
@@ -209,7 +558,8 @@ def search_properties(
 
         # If a requested property is booked, find similar available properties based on rules
         similar_available = []
-        if (property_id is not None or len(matching_booked) > 0) and not matching_available and matching_booked:
+        # (only when the customer asked for one exact property ID; area searches never show booked ones)
+        if property_id is not None and not matching_available and matching_booked:
             booked_prop = matching_booked[0]
             booked_listing = booked_prop.get("listing", "").strip().lower()
             booked_price = booked_prop.get("price_pkr")
@@ -259,7 +609,7 @@ def search_properties(
             "status": "success",
             "count": len(matching_available),
             "properties": matching_available,
-            "booked_matches": matching_booked,
+            "booked_matches": matching_booked if property_id is not None else [],
             "similar_available": similar_available,
             "message": (
                 f"Found {len(matching_available)} available property/properties."
@@ -279,27 +629,32 @@ def search_properties(
 # Tool 2: book_viewing
 # ==============================================================================
 
-def book_viewing(
+def _book_viewing_unguarded(
     customer_name: Optional[str] = None,
     property_id: Optional[str] = None,
     viewing_time: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
-    Schedules an in-person property viewing appointment.
-    Validates all inputs (including the fixed viewing time format and office hours),
-    ensures the property exists and is available,
-    prompts a human staff member in the terminal for approval (y/n),
-    appends the viewing to viewings.csv, and marks the property as 'booked'
-    in properties.csv.
-    Returns an error dictionary instead of crashing on any failure.
+    Schedules an in-person property viewing appointment with an agent covering the property's area.
+    If multiple agents cover the area, books with the first agent who has the requested slot free.
+    Validates all inputs, reserves the slot in agent_slots.csv, logs a staff alert,
+    and appends the viewing record to viewings.csv. Does NOT change properties.csv.
     """
     try:
-        # Check 1: Ensure customer_name is provided and not empty
-        if not customer_name or not str(customer_name).strip():
+        # Populate missing agent slots for today and next 14 days
+        ensure_slots(14)
+
+        # Check 1: Ensure customer_name is a real name (not empty, not a made-up placeholder)
+        clean_name = str(customer_name).strip() if customer_name else ""
+        if (
+            len(clean_name) < 2
+            or clean_name.lower() in PLACEHOLDER_NAMES
+            or not any(ch.isalpha() for ch in clean_name)
+        ):
             return {
                 "status": "error",
-                "message": "Customer name is missing. Please provide your full name to book a viewing.",
+                "message": "Customer name is missing or is only a placeholder. Ask the customer for their real full name.",
             }
 
         # Check 2: Ensure property_id is provided
@@ -343,51 +698,82 @@ def book_viewing(
                 "message": f"Property ID '{property_id}' is already booked and not available for new viewings.",
             }
 
-        # Check 6: Terminal human-in-the-loop approval
-        # Print viewing details and prompt staff for confirmation
-        price_display = (
-            f"PKR {target_property['price_pkr']:,}"
-            if isinstance(target_property["price_pkr"], int)
-            else f"PKR {target_property['price_pkr']}"
-        )
-
-        print("\n" + "=" * 55)
-        print(">>> STAFF APPROVAL REQUIRED FOR PROPERTY VIEWING <<<")
-        print(f"Customer Name : {customer_name.strip()}")
-        print(f"Property      : {target_property['property_id']} - {make_property_name(target_property)}, {price_display}")
-        print(f"Viewing Time  : {viewing_time_readable}")
-        print("=" * 55)
-
-        try:
-            choice = input("Approve? (y/n): ").strip().lower()
-        except (EOFError, KeyboardInterrupt):
-            choice = "n"
-
-        # Only 'y' proceeds; any other input or empty response returns refused
-        if choice != "y":
+        # Step a: Find agents covering the property's area
+        area = target_property["area"]
+        covering_agents = agents_for_area(area)
+        if not covering_agents:
             return {
-                "status": "refused by staff",
-                "message": "Viewing request was not approved by Prime Time Properties staff.",
+                "status": "error",
+                "message": f"No agent currently covers the area '{area}'.",
             }
 
-        # Check 7: Update property status to 'booked' in properties.csv
-        target_property["status"] = "booked"
-        save_properties(properties)
+        # Step b: Verify slot is on the hour
+        date_str = viewing_dt.strftime("%Y-%m-%d")
+        time_str = viewing_dt.strftime("%H:%M")
 
-        # Check 8: Add viewing record to viewings.csv (readable fixed format, with property name)
+        if viewing_dt.minute != 0:
+            return build_slot_error(
+                requested_time=str(viewing_time),
+                reason="viewings start on the hour",
+                date_str=date_str,
+                area=area,
+            )
+
+        # Step c: A slot is available if ANY agent covering the area has it free. Book with the first such agent.
+        slots = load_slots()
+        assigned_agent = None
+        target_slot = None
+
+        for ag_name in covering_agents:
+            for s in slots:
+                if (
+                    s["agent_name"].strip().lower() == ag_name.lower()
+                    and s["date"].strip() == date_str
+                    and s["time"].strip() == time_str
+                    and s["status"].strip().lower() == "free"
+                ):
+                    assigned_agent = ag_name
+                    target_slot = s
+                    break
+            if target_slot is not None:
+                break
+
+        # If no covering agent has this slot free, return shared error (no agent names)
+        if target_slot is None:
+            return build_slot_error(
+                requested_time=str(viewing_time),
+                reason="that time is not available",
+                date_str=date_str,
+                area=area,
+            )
+
+        # Step d: Slot is free - reserve it and save
+        target_slot["status"] = "booked"
+        target_slot["customer_name"] = clean_name
+        target_slot["property_id"] = str(target_property["property_id"])
+        target_slot["listing"] = str(target_property["listing"])
+        save_slots(slots)
+
+        # Notify staff silently via staff_alerts.log (never printed to chat)
+        notify_staff(f"[New viewing] {clean_name} | Agent {assigned_agent} | Property {target_property['property_id']} ({target_property['listing']}) | {viewing_time_readable}")
+
+        # Append to viewings.csv with agent_name and status 'booked'
         append_viewing(
-            customer_name,
-            str(target_property["property_id"]),
-            make_property_name(target_property),
-            viewing_time_readable,
+            customer_name=clean_name,
+            property_id=str(target_property["property_id"]),
+            property_name=make_property_name(target_property),
+            viewing_time=viewing_time_readable,
+            agent_name=assigned_agent,
+            status="booked",
         )
 
         return {
             "status": "success",
             "message": (
-                f"Viewing confirmed for {customer_name.strip()} for Property ID "
+                f"Viewing confirmed for {clean_name} for Property ID "
                 f"{target_property['property_id']} on {viewing_time_readable}."
             ),
+            "agent_name": assigned_agent,
             "property_details": target_property,
         }
 
@@ -396,6 +782,406 @@ def book_viewing(
             "status": "error",
             "message": f"Booking failed due to unexpected error: {str(exc)}",
         }
+
+
+# ==============================================================================
+# Tool 3: find_free_slots
+# ==============================================================================
+
+def find_free_slots(
+    property_id: str,
+    date: str,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Returns combined free one-hour viewing slots for the property's area on the required date.
+    Does NOT include any agent names.
+    If no free slots are available on that date, returns status 'success' with an empty list.
+    """
+    try:
+        ensure_slots(14)
+
+        if not property_id or not str(property_id).strip():
+            return {
+                "status": "error",
+                "message": "property_id is required to check viewing slot availability.",
+            }
+
+        if not date or not str(date).strip():
+            return {
+                "status": "error",
+                "message": "date is required and must be in YYYY-MM-DD format (for example '2026-11-23').",
+            }
+
+        try:
+            parsed_date = datetime.strptime(str(date).strip(), "%Y-%m-%d").date()
+            date_clean = parsed_date.strftime("%Y-%m-%d")
+        except ValueError:
+            return {
+                "status": "error",
+                "message": "date must be in YYYY-MM-DD format (for example '2026-11-23').",
+            }
+
+        properties = load_properties()
+        target_property = None
+        for p in properties:
+            if str(p["property_id"]).strip() == str(property_id).strip():
+                target_property = p
+                break
+
+        if target_property is None:
+            return {
+                "status": "error",
+                "message": f"Property ID '{property_id}' does not exist in our listings.",
+            }
+
+        area = target_property["area"]
+        covering = agents_for_area(area)
+        if not covering:
+            return {
+                "status": "error",
+                "message": f"No agent currently covers the area '{area}'.",
+            }
+
+        combined_slots = combined_free_slots_for_area(area, date_clean)
+
+        if not combined_slots:
+            instruction = "Say politely that there are no slots on that day and ask which other day the customer prefers. Do not mention agents."
+            return {
+                "status": "success",
+                "property_id": str(property_id).strip(),
+                "date": date_clean,
+                "slots": [],
+                "free_slots": "",
+                "instruction": instruction,
+                "message": f"No viewing slots are available on {date_clean}. {instruction}",
+            }
+
+        numbered = "\n".join(f"{i+1}. {s}" for i, s in enumerate(combined_slots))
+        return {
+            "status": "success",
+            "property_id": str(property_id).strip(),
+            "date": date_clean,
+            "slots": combined_slots,
+            "free_slots": numbered,
+            "message": f"Available viewing slots for {date_clean}:\n{numbered}",
+        }
+
+    except Exception as exc:
+        return {
+            "status": "error",
+            "message": f"Failed to find free slots due to unexpected error: {str(exc)}",
+        }
+
+
+# ==============================================================================
+# Tool 4: cancel_viewing
+# ==============================================================================
+
+def cancel_viewing(
+    customer_name: Optional[str] = None,
+    property_id: Optional[str] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Cancels an existing future booked viewing. Frees the slot in agent_slots.csv,
+    updates viewings.csv status to cancelled, and notifies staff silently.
+    """
+    try:
+        clean_name = str(customer_name).strip() if customer_name else ""
+        clean_pid = str(property_id).strip() if property_id else ""
+        if not clean_name or not clean_pid:
+            return {
+                "status": "error",
+                "message": "Both customer_name and property_id are required to cancel a viewing.",
+            }
+
+        now = datetime.now()
+        slots = load_slots()
+        target_slot = None
+
+        for s in slots:
+            if (
+                s["customer_name"].strip().lower() == clean_name.lower()
+                and str(s["property_id"]).strip() == clean_pid
+                and s["status"].strip().lower() == "booked"
+            ):
+                try:
+                    slot_dt = datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M")
+                    if slot_dt > now:
+                        target_slot = s
+                        break
+                except ValueError:
+                    continue
+
+        if target_slot is None:
+            return {
+                "status": "error",
+                "message": "No future booked viewing found for that name and property ID. Please confirm your full name and property ID.",
+            }
+
+        agent_name = target_slot["agent_name"].strip()
+        slot_dt = datetime.strptime(f"{target_slot['date'].strip()} {target_slot['time'].strip()}", "%Y-%m-%d %H:%M")
+        readable_time = format_viewing_time(slot_dt)
+
+        # Free the slot in agent_slots.csv
+        target_slot["status"] = "free"
+        target_slot["customer_name"] = ""
+        target_slot["property_id"] = ""
+        target_slot["listing"] = ""
+        save_slots(slots)
+
+        # Set latest matching viewings.csv row to status cancelled
+        update_viewings_status(clean_name, clean_pid, old_status="booked", new_status="cancelled")
+
+        # Notify staff silently via staff_alerts.log
+        notify_staff(f"[Cancelled] {clean_name} | Agent {agent_name} | Property {clean_pid} | {readable_time}")
+
+        return {
+            "status": "success",
+            "message": f"Your viewing for Property ID {clean_pid} on {readable_time} has been successfully cancelled.",
+        }
+
+    except Exception as exc:
+        return {
+            "status": "error",
+            "message": f"Cancellation failed due to unexpected error: {str(exc)}",
+        }
+
+
+# ==============================================================================
+# Tool 5: reschedule_viewing
+# ==============================================================================
+
+def reschedule_viewing(
+    customer_name: Optional[str] = None,
+    property_id: Optional[str] = None,
+    new_time: Optional[str] = None,
+    different_agent: Optional[bool] = False,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Reschedules an existing future booked viewing to a new time.
+    Default uses the same agent; if different_agent is True, uses another covering agent.
+    Never leaves the customer without a booking if target slot is not available.
+    """
+    try:
+        ensure_slots(14)
+
+        clean_name = str(customer_name).strip() if customer_name else ""
+        clean_pid = str(property_id).strip() if property_id else ""
+        if not clean_name or not clean_pid:
+            return {
+                "status": "error",
+                "message": "Both customer_name and property_id are required to reschedule a viewing.",
+            }
+
+        if not new_time or not str(new_time).strip():
+            return {
+                "status": "error",
+                "message": "new_time is required to reschedule a viewing. Please provide preferred date and time.",
+            }
+
+        # Validate new_time format, office hours, and future time
+        new_dt, time_error = validate_viewing_time(new_time)
+        if time_error:
+            return {"status": "error", "message": time_error}
+        new_time_readable = format_viewing_time(new_dt)
+
+        # Verify property exists
+        properties = load_properties()
+        target_property = None
+        for p in properties:
+            if str(p["property_id"]).strip() == clean_pid:
+                target_property = p
+                break
+
+        if target_property is None:
+            return {
+                "status": "error",
+                "message": f"Property ID '{clean_pid}' does not exist in our listings.",
+            }
+
+        area = target_property["area"]
+        new_date_str = new_dt.strftime("%Y-%m-%d")
+        new_time_str = new_dt.strftime("%H:%M")
+
+        # Verify new slot is on the hour
+        if new_dt.minute != 0:
+            return build_slot_error(
+                requested_time=str(new_time),
+                reason="viewings start on the hour",
+                date_str=new_date_str,
+                area=area,
+            )
+
+        # Find customer's existing future booked slot
+        now = datetime.now()
+        slots = load_slots()
+        old_slot = None
+
+        for s in slots:
+            if (
+                s["customer_name"].strip().lower() == clean_name.lower()
+                and str(s["property_id"]).strip() == clean_pid
+                and s["status"].strip().lower() == "booked"
+            ):
+                try:
+                    s_dt = datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M")
+                    if s_dt > now:
+                        old_slot = s
+                        break
+                except ValueError:
+                    continue
+
+        if old_slot is None:
+            return {
+                "status": "error",
+                "message": "No future booked viewing found for that name and property ID. Please confirm your full name and property ID.",
+            }
+
+        old_agent = old_slot["agent_name"].strip()
+        covering_agents = agents_for_area(area)
+
+        # Determine target agent: either a different agent or the same agent
+        target_slot = None
+        chosen_agent = None
+
+        if different_agent:
+            other_agents = [ag for ag in covering_agents if ag.lower() != old_agent.lower()]
+            for ag in other_agents:
+                for s in slots:
+                    if (
+                        s["agent_name"].strip().lower() == ag.lower()
+                        and s["date"].strip() == new_date_str
+                        and s["time"].strip() == new_time_str
+                        and s["status"].strip().lower() == "free"
+                    ):
+                        chosen_agent = ag
+                        target_slot = s
+                        break
+                if target_slot is not None:
+                    break
+        else:
+            for s in slots:
+                if (
+                    s["agent_name"].strip().lower() == old_agent.lower()
+                    and s["date"].strip() == new_date_str
+                    and s["time"].strip() == new_time_str
+                    and s["status"].strip().lower() == "free"
+                ):
+                    chosen_agent = old_agent
+                    target_slot = s
+                    break
+
+        # If chosen slot is not free, leave existing booking unchanged and return error
+        if target_slot is None:
+            return build_slot_error(
+                requested_time=str(new_time),
+                reason="that time is not available",
+                date_str=new_date_str,
+                area=area,
+            )
+
+        # Step 1: Book the new slot first
+        target_slot["status"] = "booked"
+        target_slot["customer_name"] = clean_name
+        target_slot["property_id"] = clean_pid
+        target_slot["listing"] = str(target_property["listing"])
+
+        # Step 2: Free the old slot
+        old_slot["status"] = "free"
+        old_slot["customer_name"] = ""
+        old_slot["property_id"] = ""
+        old_slot["listing"] = ""
+
+        # Step 3: Save updated slots
+        save_slots(slots)
+
+        # Step 4: Update viewings.csv (old row to rescheduled, append new row as booked)
+        update_viewings_status(clean_name, clean_pid, old_status="booked", new_status="rescheduled")
+        append_viewing(
+            customer_name=clean_name,
+            property_id=clean_pid,
+            property_name=make_property_name(target_property),
+            viewing_time=new_time_readable,
+            agent_name=chosen_agent,
+            status="booked",
+        )
+
+        # Step 5: Notify staff silently
+        old_dt = datetime.strptime(f"{old_slot['date'].strip()} {old_slot['time'].strip()}", "%Y-%m-%d %H:%M")
+        old_time_readable = format_viewing_time(old_dt)
+        notify_staff(f"[Rescheduled] {clean_name} | Agent {chosen_agent} | Property {clean_pid} | {old_time_readable} -> {new_time_readable}")
+
+        return {
+            "status": "success",
+            "message": (
+                f"Viewing for Property ID {clean_pid} has been rescheduled to {new_time_readable}. "
+                f"Our agent {chosen_agent} will contact you."
+            ),
+            "agent_name": chosen_agent,
+            "property_details": target_property,
+        }
+
+    except Exception as exc:
+        return {
+            "status": "error",
+            "message": f"Rescheduling failed due to unexpected error: {str(exc)}",
+        }
+
+
+# ==============================================================================
+# Guard: one customer, one viewing per property
+# ==============================================================================
+
+def find_existing_booking(customer_name, property_id):
+    # Looks for a FUTURE slot already booked by this customer for this property.
+    # If anything goes wrong here we return None, so a bug never blocks a normal booking.
+    try:
+        now = datetime.now()
+        for row in load_slots():
+            if str(row.get("status", "")).strip().lower() != "booked":
+                continue
+            if str(row.get("customer_name", "")).strip().lower() != str(customer_name).strip().lower():
+                continue
+            if str(row.get("property_id", "")).strip() != str(property_id).strip():
+                continue
+            slot_time = datetime.strptime(f"{row['date']} {row['time']}", "%Y-%m-%d %H:%M")
+            if slot_time > now:
+                return row
+    except Exception:
+        return None
+    return None
+
+
+def book_viewing(
+    customer_name: Optional[str] = None,
+    property_id: Optional[str] = None,
+    viewing_time: Optional[str] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    # Guard: if this customer already has a viewing for this property, do not make a
+    # second one. Gemini is told to ask if they want to change the old viewing instead.
+    if customer_name and property_id:
+        existing = find_existing_booking(customer_name, property_id)
+        if existing:
+            return {
+                "status": "error",
+                "message": (
+                    f"This customer already has a viewing for Property {property_id} on "
+                    f"{existing['date']} at {existing['time']}. Do not make a second booking. "
+                    "Ask the customer if they want to change that viewing (then use "
+                    "reschedule_viewing) or keep it."
+                ),
+            }
+    # No existing booking, so run the normal booking code (all the old checks still apply).
+    return _book_viewing_unguarded(
+        customer_name=customer_name,
+        property_id=property_id,
+        viewing_time=viewing_time,
+        **kwargs,
+    )
 
 
 # ==============================================================================

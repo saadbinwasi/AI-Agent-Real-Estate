@@ -20,7 +20,13 @@ from google import genai
 from google.genai import types
 
 # Import the tool implementations from agent.py
-from agent import book_viewing, search_properties
+from agent import (
+    book_viewing,
+    cancel_viewing,
+    find_free_slots,
+    reschedule_viewing,
+    search_properties,
+)
 
 # Load environment variables from .env file
 load_dotenv()
@@ -44,15 +50,17 @@ USE WHEN: The user wants to search, browse, or check properties in Karachi
   by area, type, listing, budget, or property ID.
 DO NOT USE: Do not use to schedule or book a property viewing; use
   book_viewing instead.
-INPUT: area (optional string), type (optional string), listing (optional
-  string), max_budget (optional integer), property_id (optional string).
+INPUT: area (optional string), type (optional string), listing ('rent' or
+  'sale', set ONLY if the customer said so; never guess it), max_budget
+  (optional integer), property_id (optional string).
 RETURNS: Dictionary with status ('success' or 'error'), available
   matching properties list, and booked matches if queried;
   each property may include listing_url."""
 
 BOOK_VIEWING_CONTRACT = """\
-WHAT: Schedules a viewing appointment, prompts staff for terminal
-  approval (y/n), appends to viewings.csv, and marks property as booked.
+WHAT: Books a one-hour viewing with the agent who covers the property's area,
+  marks that agent's slot as booked in agent_slots.csv and appends to
+  viewings.csv. It does not change the property's own status.
 USE WHEN: The customer has chosen an available property, provided their
   full name and an exact viewing date and time, and confirmed they want to view it.
 DO NOT USE: Do not use to search or browse properties or check availability;
@@ -61,8 +69,46 @@ INPUT: customer_name (required string), property_id (required string),
   viewing_time (required string, exactly 'YYYY-MM-DD HH:MM' in 24-hour time,
   for example '2026-11-23 16:00'; office hours are 10 AM to 7 PM and the
   last viewing starts at 6 PM).
-RETURNS: Dictionary with status ('success', 'error', or 'refused by staff')
-  and a status message."""
+RETURNS: Dictionary with status ('success' or 'error') and a message. If the
+  slot is taken or outside the agent's hours, the error message contains
+  that day's free slots as numbered lines. On success the message includes the
+  agent's name."""
+
+FIND_FREE_SLOTS_CONTRACT = """\
+WHAT: Reads agents.csv and agent_slots.csv and returns the free one-hour
+  viewing slots across all agents who cover the property's area.
+USE WHEN: The customer has chosen a property and given a viewing date, but
+  has not given a viewing time or asks when a property can be viewed.
+DO NOT USE: Do not use to search for properties (use search_properties) or
+  to book a viewing (use book_viewing).
+INPUT: property_id (required string), date (required string, exactly 'YYYY-MM-DD').
+RETURNS: Dictionary with status ('success' or 'error') and free slots per date
+  as numbered lines like '1. 10:00 AM - 11:00 AM', never agent names."""
+
+CANCEL_VIEWING_CONTRACT = """\
+WHAT: Cancels a customer's booked viewing, frees the slot in agent_slots.csv
+  and marks the row cancelled in viewings.csv.
+USE WHEN: The customer wants to cancel a viewing they already booked and has
+  given their name and the property.
+DO NOT USE: Do not use to change a viewing's time (use reschedule_viewing)
+  or to make a new booking.
+INPUT: customer_name (required string), property_id (required string).
+RETURNS: Dictionary with status ('success' or 'error') and a message."""
+
+RESCHEDULE_VIEWING_CONTRACT = """\
+WHAT: Moves a customer's existing viewing to a new time, with the same agent
+  or, if asked, a different agent who covers the same area.
+USE WHEN: The customer already has a booked viewing and wants a different
+  time, or says they want a different agent.
+DO NOT USE: Do not use for a first booking (use book_viewing) or to cancel
+  (use cancel_viewing).
+INPUT: customer_name (required string), property_id (required string),
+  new_time (required string, exactly 'YYYY-MM-DD HH:MM' in 24-hour time,
+  between 10:00 and 18:00), different_agent (optional boolean, true only if
+  the customer asks for another agent).
+RETURNS: Dictionary with status ('success' or 'error') and a message. If the
+  new slot is not available, the message contains the free slots as numbered
+  lines."""
 
 
 # ==============================================================================
@@ -85,7 +131,7 @@ search_properties_declaration = types.FunctionDeclaration(
             ),
             "listing": types.Schema(
                 type="STRING",
-                description="Listing type: 'rent' or 'sale'.",
+                description="Listing type: 'rent' or 'sale'. Set it ONLY if the customer clearly said it (rent/kiraya or sale/kharidna). If they did not, do not call the tool; ask them first.",
             ),
             "max_budget": types.Schema(
                 type="INTEGER",
@@ -122,14 +168,92 @@ book_viewing_declaration = types.FunctionDeclaration(
     ),
 )
 
+find_free_slots_declaration = types.FunctionDeclaration(
+    name="find_free_slots",
+    description=FIND_FREE_SLOTS_CONTRACT,
+    parameters=types.Schema(
+        type="OBJECT",
+        properties={
+            "property_id": types.Schema(
+                type="STRING",
+                description="The property ID of the selected property to check free viewing slots for.",
+            ),
+            "date": types.Schema(
+                type="STRING",
+                description="Required viewing date in YYYY-MM-DD format (e.g., '2026-11-23').",
+            ),
+        },
+        required=["property_id", "date"],
+    ),
+)
+
+cancel_viewing_declaration = types.FunctionDeclaration(
+    name="cancel_viewing",
+    description=CANCEL_VIEWING_CONTRACT,
+    parameters=types.Schema(
+        type="OBJECT",
+        properties={
+            "customer_name": types.Schema(
+                type="STRING",
+                description="Full name of the customer whose viewing is being cancelled.",
+            ),
+            "property_id": types.Schema(
+                type="STRING",
+                description="The property ID of the viewing to cancel.",
+            ),
+        },
+        required=["customer_name", "property_id"],
+    ),
+)
+
+reschedule_viewing_declaration = types.FunctionDeclaration(
+    name="reschedule_viewing",
+    description=RESCHEDULE_VIEWING_CONTRACT,
+    parameters=types.Schema(
+        type="OBJECT",
+        properties={
+            "customer_name": types.Schema(
+                type="STRING",
+                description="Full name of the customer rescheduling the viewing.",
+            ),
+            "property_id": types.Schema(
+                type="STRING",
+                description="The property ID of the viewing to reschedule.",
+            ),
+            "new_time": types.Schema(
+                type="STRING",
+                description="New viewing date and time in 24-hour format YYYY-MM-DD HH:MM (e.g., '2026-11-23 16:00'). Must be between 10:00 and 18:00.",
+            ),
+            "different_agent": types.Schema(
+                type="BOOLEAN",
+                description="Optional boolean, true only if the customer asks for a different agent.",
+            ),
+        },
+        required=["customer_name", "property_id", "new_time"],
+    ),
+)
+
 # Map function names to their Python implementations
 tool_map = {
     "search_properties": search_properties,
     "book_viewing": book_viewing,
+    "find_free_slots": find_free_slots,
+    "cancel_viewing": cancel_viewing,
+    "reschedule_viewing": reschedule_viewing,
 }
 
 # Combine function declarations into a Google GenAI Tool
-agent_tools = [types.Tool(function_declarations=[search_properties_declaration, book_viewing_declaration])]
+agent_tools = [
+    types.Tool(
+        function_declarations=[
+            search_properties_declaration,
+            book_viewing_declaration,
+            find_free_slots_declaration,
+            cancel_viewing_declaration,
+            reschedule_viewing_declaration,
+        ]
+    )
+]
 
 
 # ==============================================================================
@@ -142,16 +266,22 @@ Your primary mission is to help clients discover properties in Karachi and sched
 
 CORE RULES:
 1. ONLY talk about properties returned by the search_properties tool. NEVER invent, fabricate, or assume any property, price, bedroom count, or area.
-2. If important search details are missing (such as area, budget, or whether they want rent or sale), ASK the user politely. Never guess.
-3. If a user asks for a property that is booked (for instance Property 115 in Clifton), clearly state that it is currently booked and recommend similar available properties. When you show similar properties for a booked one, say which are in the same area and which are in a different area. If there are none, say so honestly and ask what the customer wants. Never invent properties.
+2. Before a general search_properties call you must know BOTH the area AND whether the customer wants rent or sale (rent / kiraya = rent; kharidna / khareedna / sale = sale). If either one is missing, do NOT call search_properties. Ask one short question for the missing part, for example 'Aap rent par chahte hain ya kharidna chahte hain?'. Never guess rent or sale and never fill the listing input yourself. Type, bedrooms and budget are optional; ask about them only if it helps. Exception: if the customer names a specific property ID you may search that ID directly.
+3. If a user asks for a property that is booked (for instance Property 115 in Clifton), clearly state that it is currently booked and recommend similar available properties. When you show similar properties for a booked one, say which are in the same area and which are in a different area. If there are none, say so honestly and ask what the customer wants. Never invent properties. Mention a booked property ONLY when the customer asked for that exact property. When the customer searches by area, type or budget, show only available properties and never say that other properties are booked.
 4. When you show a property, include its listing_url ONLY if the search_properties result has a non-empty listing_url. Never create, guess or edit a link.
 5. Reply in plain text only, like a WhatsApp message. Never use markdown: no asterisks, no bold, no bullet symbols, no [text](url) links. List properties as numbered lines in this style: '1. Property 130, Clifton, 3-bedroom flat for rent, PKR 270,000 per month. Link: https://...'. Always say whether a property is for RENT or for SALE. For rent show 'per month'; for sale show just the price in PKR. Write the link as a plain URL, only if listing_url is non-empty.
 6. Booking Protocol:
    - Ask for the customer's name and preferred viewing day and time before calling book_viewing.
    - NEVER book until the customer has explicitly chosen an available property and provided their details.
+   - Use only the name the customer actually typed. Never use a placeholder such as Customer, Unknown or User; if you do not have a real name, ask for it.
    - Always verify that the property exists and is available using search_properties before calling book_viewing, even if the customer directly requests booking a specific property ID.
-   - If book_viewing returns {"status": "refused by staff"}, inform the customer respectfully that the viewing could not be approved by staff at this time.
-   - If book_viewing returns an error about the time, explain it to the customer politely and ask for a new time.
+   - Before EVERY book_viewing call, first call search_properties with that property_id in the same turn, even if the customer already gave the property, day, time and name. Never call book_viewing without searching first.
+   - Never tell the customer an agent's name, an agent's schedule, or whose slot is free or taken before a booking is confirmed. If a time is not available, just say that time is not available and show the numbered slots.
+   - After a booking succeeds, confirm the property, the day, date and time (with AM or PM) and say that our agent <agent name from the result> will contact them.
+   - If the customer has not told you which day they want to view a property, do NOT call find_free_slots. First ask which day suits them. Use the CALENDAR to turn kal, parson or a weekday name into a date. After the customer gives the day, call find_free_slots and show the slots exactly as numbered lines.
+   - If a requested time is not available, never just say no. Politely say that the time is not available, then show that day's free slots exactly as the numbered lines the tool returned, and ask which one the customer prefers.
+   - If the customer wants to change a booking, use reschedule_viewing (same agent unless they ask for a different one). If they want to cancel, use cancel_viewing. If you do not have the customer's name or the property, ask for them first.
+   - Reply in the customer's language.
 7. Language Handling:
    - Understand English and Roman Urdu fluently.
    - ALWAYS reply in the language the customer uses. If the user chats in English, reply in English. If the user chats in Roman Urdu (e.g., 'mujhe DHA Phase 6 mein 2 bed flat chahiye'), reply in Roman Urdu.
@@ -161,7 +291,9 @@ CORE RULES:
 BOOKING_TIME_RULES = """BOOKING TIME RULES:
 - Use ONLY the calendar above to turn aaj, kal, parson, tomorrow or a weekday name into a date. Never calculate dates yourself.
 - A weekday name means the next coming one in the calendar. If the customer names today's own weekday, ask whether they mean today or next week.
-- Viewings are only between 10 AM and 7 PM, and the last viewing starts at 6 PM. An hour of 10 or 11 means AM. An hour of 12, 1, 2, 3, 4, 5 or 6 means PM.
+- Viewings are one-hour slots from 10 AM to 7 PM. The first slot is 10:00 AM 
+- 11:00 AM and the last slot is 6:00 PM - 7:00 PM. A slot written as "6:00 PM - 7:00 PM" STARTS at 6:00 PM (18:00) and it IS valid. An hour of 10 or 11 means AM. An hour of 12, 1, 2, 3, 4, 5 or 6 means PM.
+- If the customer picks a slot from the list you just showed, by number or by time (a bare "5" means item 5 of the last numbered list), that slot is valid. Never tell the customer a listed slot is unavailable. Convert it to viewing_time (for example "6:00 PM - 7:00 PM" on 2026-11-24 is "2026-11-24 18:00"). If you do not have their name yet, ask for it, then call book_viewing.
 - If the customer asks for a time outside these hours (for example 7 baje, 8 baje, night, or before 10 AM), say so politely and offer a time between 10 AM and 6 PM.
 - If the customer gave no day at all, ask which day. Never book with a vague time.
 - Call book_viewing with viewing_time as YYYY-MM-DD HH:MM in 24-hour time (for example 2026-11-23 16:00).
@@ -244,6 +376,21 @@ def format_tool_result(tool_name: str, result: Dict[str, Any]) -> str:
 
     # book_viewing: show status and message
     if tool_name == "book_viewing":
+        msg = result.get("message", "")
+        return f"status={status}, {msg}" if msg else f"status={status}"
+
+    # find_free_slots: show status and message
+    if tool_name == "find_free_slots":
+        msg = result.get("message", "")
+        return f"status={status}, {msg}" if msg else f"status={status}"
+
+    # cancel_viewing: show status and message
+    if tool_name == "cancel_viewing":
+        msg = result.get("message", "")
+        return f"status={status}, {msg}" if msg else f"status={status}"
+
+    # reschedule_viewing: show status and message
+    if tool_name == "reschedule_viewing":
         msg = result.get("message", "")
         return f"status={status}, {msg}" if msg else f"status={status}"
 

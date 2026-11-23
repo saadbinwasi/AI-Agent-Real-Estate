@@ -3,17 +3,18 @@ property_id,area,type,listing,bedrooms,price_pkr,status,listing_url
 102,Gulshan-e-Iqbal,house,sale,4,55000000,available,
 103,North Nazimabad,portion,rent,3,65000,available,
 104,North Nazimabad,portion,sale,3,22000000,available,
-105,Bahadurabad,flat,rent,3,90000,available,
+105,Bahadurabad,flat,rent,3,90000,booked,
 106,Bahadurabad,flat,sale,2,26000000,available,
 107,Gulistan-e-Jauhar,flat,rent,3,45000,available,
 108,Gulistan-e-Jauhar,house,sale,4,35000000,available,
 109,Clifton,flat,rent,3,220000,available,https://www.zameen.com/sample/109
 110,DHA Phase 6,house,sale,5,135000000,available,
-112,DHA Phase 6,flat,rent,2,135000,available,https://www.zameen.com/sample/112
+112,DHA Phase 6,flat,rent,2,135000,booked,https://www.zameen.com/sample/112
 115,Clifton,flat,rent,3,250000,booked,
 130,Clifton,flat,rent,3,270000,available,https://www.zameen.com/sample/130
 131,Clifton,portion,rent,3,240000,booked,https://www.zameen.com/sample/131
-132,Clifton,flat,rent,2,195000,available,
+132,Clifton,flat,rent,2,195000,available, 
 133,Clifton,flat,sale,3,65000000,available,
 134,Clifton,house,rent,4,340000,available,
 135,DHA Phase 6,flat,rent,3,260000,available,
+136,DHA Phase 7,flat,sale,4,30000000,available,
