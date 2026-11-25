@@ -24,6 +24,7 @@ from agent import (
     book_viewing,
     cancel_viewing,
     find_free_slots,
+    find_my_bookings,
     reschedule_viewing,
     search_properties,
 )
@@ -233,6 +234,33 @@ reschedule_viewing_declaration = types.FunctionDeclaration(
     ),
 )
 
+FIND_MY_BOOKINGS_CONTRACT = """\
+WHAT: Looks up the customer's own upcoming booked viewings by their name
+  (read-only, changes nothing).
+USE WHEN: The customer asks about their own booking, for example 'meri booking
+  dekho', 'kya meri booking hai', 'my booking', or says they booked earlier
+  and you cannot see it.
+DO NOT USE: Do not use to make, change or cancel a booking, or to search
+  properties.
+INPUT: customer_name (required string, the name the customer booked with).
+RETURNS: Dictionary with status, count and a message listing each upcoming
+  booking (property, day, date, time). Never contains agent names."""
+
+find_my_bookings_declaration = types.FunctionDeclaration(
+    name="find_my_bookings",
+    description=FIND_MY_BOOKINGS_CONTRACT,
+    parameters=types.Schema(
+        type="OBJECT",
+        properties={
+            "customer_name": types.Schema(
+                type="STRING",
+                description="Full name the customer used for the booking.",
+            ),
+        },
+        required=["customer_name"],
+    ),
+)
+
 # Map function names to their Python implementations
 tool_map = {
     "search_properties": search_properties,
@@ -240,6 +268,7 @@ tool_map = {
     "find_free_slots": find_free_slots,
     "cancel_viewing": cancel_viewing,
     "reschedule_viewing": reschedule_viewing,
+    "find_my_bookings": find_my_bookings,
 }
 
 # Combine function declarations into a Google GenAI Tool
@@ -251,6 +280,7 @@ agent_tools = [
             find_free_slots_declaration,
             cancel_viewing_declaration,
             reschedule_viewing_declaration,
+            find_my_bookings_declaration,
         ]
     )
 ]
@@ -281,6 +311,7 @@ CORE RULES:
    - If the customer has not told you which day they want to view a property, do NOT call find_free_slots. First ask which day suits them. Use the CALENDAR to turn kal, parson or a weekday name into a date. After the customer gives the day, call find_free_slots and show the slots exactly as numbered lines.
    - If a requested time is not available, never just say no. Politely say that the time is not available, then show that day's free slots exactly as the numbered lines the tool returned, and ask which one the customer prefers.
    - If the customer wants to change a booking, use reschedule_viewing (same agent unless they ask for a different one). If they want to cancel, use cancel_viewing. If you do not have the customer's name or the property, ask for them first.
+   - If the customer asks about their own booking (for example 'meri booking dekho', 'kya meri booking hai', 'my booking'), ask for their name if you do not have it, then call find_my_bookings with that name. Tell them the property, day, date and time (with AM or PM) exactly as the tool returned. If nothing is found, say so politely and ask for the exact name and property ID they booked with. If they then want to change or cancel, use the property ID from the result. Do not mention agents.
    - Reply in the customer's language.
 7. Language Handling:
    - Understand English and Roman Urdu fluently.
@@ -393,6 +424,10 @@ def format_tool_result(tool_name: str, result: Dict[str, Any]) -> str:
     if tool_name == "reschedule_viewing":
         msg = result.get("message", "")
         return f"status={status}, {msg}" if msg else f"status={status}"
+
+    # find_my_bookings: show status and how many bookings were found
+    if tool_name == "find_my_bookings":
+        return f"status={status}, found={result.get('count', 0)}"
 
     # Fallback for unknown tools
     return str(result)

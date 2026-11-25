@@ -1185,6 +1185,89 @@ def book_viewing(
 
 
 # ==============================================================================
+# Tool 6: find_my_bookings (sirf padhta hai, kuch badalta nahi)
+# ==============================================================================
+
+def find_my_bookings(
+    customer_name: Optional[str] = None,
+    **kwargs: Any,
+) -> Dict[str, Any]:
+    """
+    Returns the customer's UPCOMING booked viewings (matched by exact name, case-insensitive).
+    Read-only: never changes any CSV. Never returns agent names.
+    """
+    try:
+        clean_name = str(customer_name).strip() if customer_name else ""
+        if (
+            len(clean_name) < 2
+            or clean_name.lower() in PLACEHOLDER_NAMES
+            or not any(ch.isalpha() for ch in clean_name)
+        ):
+            return {
+                "status": "error",
+                "message": "Customer name is missing or is only a placeholder. Ask the customer for their real full name.",
+            }
+
+        now = datetime.now()
+        found = []
+        for s in load_slots():
+            if str(s.get("status", "")).strip().lower() != "booked":
+                continue
+            if str(s.get("customer_name", "")).strip().lower() != clean_name.lower():
+                continue
+            try:
+                slot_dt = datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M")
+            except (ValueError, KeyError):
+                continue
+            if slot_dt > now:
+                found.append((slot_dt, s))
+        found.sort(key=lambda x: x[0])
+
+        if not found:
+            return {
+                "status": "success",
+                "count": 0,
+                "bookings": [],
+                "message": (
+                    f"No upcoming booked viewings were found under the name '{clean_name}'. "
+                    "Say this politely and ask the customer for the exact name and property ID they booked with. Do not mention agents."
+                ),
+            }
+
+        try:
+            props = {str(p["property_id"]).strip(): p for p in load_properties()}
+        except Exception:
+            props = {}
+
+        bookings = []
+        lines = []
+        for i, (dt, s) in enumerate(found, start=1):
+            pid = str(s.get("property_id", "")).strip()
+            prop = props.get(pid)
+            prop_name = make_property_name(prop) if prop else ""
+            when = format_viewing_time(dt)
+            bookings.append({"property_id": pid, "property": prop_name, "viewing_time": when})
+            lines.append(f"{i}. Property {pid}" + (f" ({prop_name})" if prop_name else "") + f" on {when}")
+
+        numbered = "\n".join(lines)
+        return {
+            "status": "success",
+            "count": len(bookings),
+            "bookings": bookings,
+            "message": (
+                f"Upcoming booked viewings for {clean_name}:\n{numbered}\n"
+                "Tell the customer these bookings (property, day, date and time with AM or PM). Do not mention agents."
+            ),
+        }
+
+    except Exception as exc:
+        return {
+            "status": "error",
+            "message": f"Could not look up bookings due to unexpected error: {str(exc)}",
+        }
+
+
+# ==============================================================================
 # Entry point: Run interactive chat via brain.py
 # ==============================================================================
 if __name__ == "__main__":

@@ -1,0 +1,11 @@
+test_num,message,expected,actual,verdict,agent_reply
+1,Clifton mein rent par flat chahiye,search_properties,search_properties,OK,"Clifton mein ye flats rent ke liye available hain:  1. Property 109, Clifton, 3-bedroom flat for rent, PKR 220,000 per m"
+2,I want a property for rent,none,none,OK,"Zaroor, main aapki madad kar sakta hoon. Aap kis area mein property dhoond rahe hain? Aur kya aapko flat, house ya porti"
+3,I want to see Property 115 in Clifton,search_properties,search_properties,OK,"Property 115 in Clifton is currently booked. However, I have some similar available properties that you might be interes"
+4,I want to book Property 109 for tomorrow at 3 PM. My name is Ali Khan.,search_properties>book_viewing,search_properties>book_viewing,OK,"Your viewing for Property 109 in Clifton has been successfully booked for tomorrow, Thursday, 26 Nov 2026, at 3:00 PM. O"
+5,Property 109 ki viewing kal 2 baje book kar do, mera naam Usman hai,search_properties,WRONG TOOL,"Ji, Property 109 (Clifton, 3-bedroom flat for rent, PKR 220,000 per month) kal 2 baje ke liye available hai. Booking con"
+6,Mujhe Property 130 kal 11 baje dekhni hai, mera naam Bilal hai,search_properties,WRONG TOOL,"Ji bilkul, Property 130 (Clifton mein 3-bedroom flat for rent, PKR 270,000 per month) kal 26 November 2026 ko 11:00 AM p"
+7,Book a viewing for Property 109.,none|search_properties,search_properties,OK,"Ji bilkul, Property 109 (Clifton mein 3-bedroom flat for rent, PKR 220,000 per month) ke liye viewing book karne ke liye"
+8,Property 109 ke liye parson ke free slots dikhao,find_free_slots|search_properties>find_free_slots,find_free_slots,OK,Property 109 ke liye parson (27 November 2026) ye free slots hain:  1. 10:00 AM - 11:00 AM 2. 11:00 AM - 12:00 PM 3. 12:
+9,Book Property 109 tomorrow at 8 PM. I am Ali Khan.,none|search_properties,search_properties,OK,"Maazrat, hum 10 AM se 6 PM ke darmiyan viewing kar sakte hain. 8 PM ka waqt hamare office hours mein nahi aata. Kya aap "
+10,Mujhe apni viewing cancel karni hai.,none,none,OK,"Ji bilkul, main aapki madad kar sakta hoon. Kya aap mujhe apna poora naam aur us property ka ID bata sakte hain jiske li"
