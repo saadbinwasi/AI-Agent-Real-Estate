@@ -1,12 +1,9 @@
 customer_name,property_id,property_name,viewing_time,booked_at,agent_name,status
 Ahmed,109,Clifton - 3 Bed Flat (Rent),Mon 23 Nov 2026 - 11:00 AM,2026-11-22 14:53:58,Hamza,booked
 areeqa,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Tue 24 Nov 2026 - 5:00 PM,2026-11-22 15:31:43,Saad,booked
-Azam Khan,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Mon 23 Nov 2026 - 6:00 PM,2026-11-22 16:31:42,Saad,rescheduled
-Azam Khan,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Tue 24 Nov 2026 - 3:00 PM,2026-11-22 17:47:09,Saad,rescheduled
 Azam Khan,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Mon 23 Nov 2026 - 5:00 PM,2026-11-22 17:53:21,Saad,cancelled
 rabbia khan,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Mon 23 Nov 2026 - 5:00 PM,2026-11-22 17:59:17,Saad,booked
 Laraib khan,135,DHA Phase 6 - 3 Bed Flat (Rent),Mon 23 Nov 2026 - 3:00 PM,2026-11-22 18:57:25,Hamza,booked
 abdul wasi khan,109,Clifton - 3 Bed Flat (Rent),Wed 25 Nov 2026 - 10:00 AM,2026-11-24 14:28:58,Hamza,booked
-saad,109,Clifton - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 6:00 PM,2026-11-25 13:54:14,Hamza,rescheduled
-Saad,109,Clifton - 3 Bed Flat (Rent),Fri 27 Nov 2026 - 5:00 PM,2026-11-25 14:03:00,Hamza,rescheduled
 saad,109,Clifton - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 11:00 AM,2026-11-25 14:41:17,Hamza,booked
+Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 3:00 PM,2026-11-26 10:30:06,Hamza,cancelled

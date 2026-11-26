@@ -184,6 +184,64 @@ def update_viewings_status(customer_name: str, property_id: str, old_status: str
     return False
 
 
+def log_viewing_event(event, customer_name, property_id, property_name, viewing_time, agent_name, details=""):
+    """
+    History file: one line for every booking, reschedule and cancel in viewings_log.csv.
+    Lines are only added, never changed. A problem here must never break a booking.
+    """
+    try:
+        log_path = VIEWINGS_CSV.with_name("viewings_log.csv")
+        header = ["logged_at", "event", "customer_name", "property_id", "property_name", "viewing_time", "agent_name", "details"]
+        is_new = (not log_path.exists()) or log_path.stat().st_size == 0
+        with open(log_path, mode="a", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            if is_new:
+                writer.writerow(header)
+            writer.writerow([
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                event,
+                str(customer_name).strip(),
+                str(property_id).strip(),
+                property_name,
+                str(viewing_time).strip(),
+                str(agent_name).strip(),
+                details,
+            ])
+    except Exception:
+        pass
+
+
+def reschedule_viewings_row(customer_name, property_id, new_viewing_time, new_agent):
+    """
+    Changes the customer's current 'booked' row in viewings.csv IN PLACE (new time, new agent),
+    so one booking stays one row. Returns the old viewing time text, or None if no such row exists.
+    """
+    if not VIEWINGS_CSV.exists():
+        return None
+    with open(VIEWINGS_CSV, mode="r", encoding="utf-8") as f:
+        reader = csv.DictReader(f)
+        fieldnames = reader.fieldnames
+        rows = [dict(r) for r in reader]
+    clean_name = str(customer_name).strip().lower()
+    clean_pid = str(property_id).strip()
+    for i in range(len(rows) - 1, -1, -1):
+        r = rows[i]
+        if (
+            r.get("customer_name", "").strip().lower() == clean_name
+            and str(r.get("property_id", "")).strip() == clean_pid
+            and r.get("status", "").strip().lower() == "booked"
+        ):
+            old_time = r.get("viewing_time", "")
+            rows[i]["viewing_time"] = new_viewing_time
+            rows[i]["agent_name"] = str(new_agent).strip()
+            with open(VIEWINGS_CSV, mode="w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fieldnames)
+                writer.writeheader()
+                writer.writerows(rows)
+            return old_time
+    return None
+
+
 def append_viewing(
     customer_name: str,
     property_id: str,
@@ -191,6 +249,7 @@ def append_viewing(
     viewing_time: str,
     agent_name: str,
     status: str = "booked",
+    log_event: bool = True,
 ) -> None:
     """
     Append a new booking record to viewings.csv with agent_name and status.
@@ -229,6 +288,9 @@ def append_viewing(
             agent_name.strip(),
             status.strip(),
         ])
+
+    if log_event:
+        log_viewing_event(status.strip(), customer_name, property_id, property_name, viewing_time, agent_name)
 
 
 # ==============================================================================
@@ -933,6 +995,11 @@ def cancel_viewing(
 
         # Set latest matching viewings.csv row to status cancelled
         update_viewings_status(clean_name, clean_pid, old_status="booked", new_status="cancelled")
+        try:
+            _prop_name = next(make_property_name(pp) for pp in load_properties() if str(pp["property_id"]).strip() == clean_pid)
+        except Exception:
+            _prop_name = ""
+        log_viewing_event("cancelled", clean_name, clean_pid, _prop_name, readable_time, agent_name)
 
         # Notify staff silently via staff_alerts.log
         notify_staff(f"[Cancelled] {clean_name} | Agent {agent_name} | Property {clean_pid} | {readable_time}")
@@ -1098,15 +1165,25 @@ def reschedule_viewing(
         # Step 3: Save updated slots
         save_slots(slots)
 
-        # Step 4: Update viewings.csv (old row to rescheduled, append new row as booked)
-        update_viewings_status(clean_name, clean_pid, old_status="booked", new_status="rescheduled")
-        append_viewing(
-            customer_name=clean_name,
-            property_id=clean_pid,
-            property_name=make_property_name(target_property),
-            viewing_time=new_time_readable,
-            agent_name=chosen_agent,
-            status="booked",
+        # Step 4: Update viewings.csv IN PLACE (one booking = one row) and write the history line
+        old_row_time = reschedule_viewings_row(clean_name, clean_pid, new_time_readable, chosen_agent)
+        if old_row_time is None:
+            # no row found (very old data): add one, without a second "booked" history line
+            append_viewing(
+                customer_name=clean_name,
+                property_id=clean_pid,
+                property_name=make_property_name(target_property),
+                viewing_time=new_time_readable,
+                agent_name=chosen_agent,
+                status="booked",
+                log_event=False,
+            )
+        _old_when = old_row_time or format_viewing_time(
+            datetime.strptime(f"{old_slot['date'].strip()} {old_slot['time'].strip()}", "%Y-%m-%d %H:%M")
+        )
+        log_viewing_event(
+            "rescheduled", clean_name, clean_pid, make_property_name(target_property),
+            new_time_readable, chosen_agent, details=f"changed from {_old_when}",
         )
 
         # Step 5: Notify staff silently

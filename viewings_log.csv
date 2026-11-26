@@ -1,0 +1,4 @@
+logged_at,event,customer_name,property_id,property_name,viewing_time,agent_name,details
+2026-11-26 10:30:06,booked,Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Fri 27 Nov 2026 - 3:00 PM,Hamza,
+2026-11-26 10:34:14,rescheduled,Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 3:00 PM,Hamza,changed from Fri 27 Nov 2026 - 3:00 PM
+2026-11-26 10:35:55,cancelled,Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 3:00 PM,Hamza,
