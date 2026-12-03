@@ -70,11 +70,10 @@ PT_AVATAR_URI = LOGO_URI  # chat avatar = company logo
 # Suggestions shown under the centered search bar (icon, label shown, prompt put in the search bar).
 # Clicking one only fills the search bar. The customer edits it and presses Enter.
 SUGGESTIONS: List[Tuple[str, str, str]] = [
-    (":material/search:", "Find a property for rent", "I am looking for a property for rent in "),
-    (":material/home:", "Buy a property", "I want to buy a property in "),
-    (":material/event_available:", "Book a property viewing", "I want to book a viewing for Property "),
-    (":material/event_repeat:", "Reschedule my viewing", "I want to reschedule my viewing for Property "),
-    (":material/event_busy:", "Cancel my viewing", "I want to cancel my viewing for Property "),
+    (":material/sell:", "Sell my property", "I want to sell my property in "),
+    (":material/key:", "Rent out my property", "I want to put my property on rent in  "),
+    (":material/real_estate_agent:", "Buy a property", "I want to buy a property. Please show me the available options in "),
+    (":material/search:", "Find a property to rent", "I am looking for a property on rent. Please show me the available options in"),
 ]
 
 # Custom CSS: calm, sober, premium real estate look.
@@ -1397,7 +1396,7 @@ if not chat_started:
                 st.text_input(
                     "Message",
                     key="landing_input",
-                    placeholder="Ask about a property or book a viewing...",
+                    placeholder="Ask about buying, renting or selling a property...",
                     label_visibility="collapsed",
                 )
             with col_send:

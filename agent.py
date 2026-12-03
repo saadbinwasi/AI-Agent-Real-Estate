@@ -163,13 +163,14 @@ def update_viewings_status(customer_name: str, property_id: str, old_status: str
     clean_pid = str(property_id).strip()
 
     # Search from the bottom to update the latest matching row
+    accepted = {"booked", "rescheduled"} if old_status.lower() == "booked" else {old_status.lower()}
     match_index = None
     for i in range(len(rows) - 1, -1, -1):
         r = rows[i]
         if (
             r.get("customer_name", "").strip().lower() == clean_name
             and str(r.get("property_id", "")).strip() == clean_pid
-            and r.get("status", "").strip().lower() == old_status.lower()
+            and r.get("status", "").strip().lower() in accepted
         ):
             match_index = i
             break
@@ -229,11 +230,12 @@ def reschedule_viewings_row(customer_name, property_id, new_viewing_time, new_ag
         if (
             r.get("customer_name", "").strip().lower() == clean_name
             and str(r.get("property_id", "")).strip() == clean_pid
-            and r.get("status", "").strip().lower() == "booked"
+            and r.get("status", "").strip().lower() in ("booked", "rescheduled")
         ):
             old_time = r.get("viewing_time", "")
             rows[i]["viewing_time"] = new_viewing_time
             rows[i]["agent_name"] = str(new_agent).strip()
+            rows[i]["status"] = "rescheduled"
             with open(VIEWINGS_CSV, mode="w", newline="", encoding="utf-8") as f:
                 writer = csv.DictWriter(f, fieldnames=fieldnames)
                 writer.writeheader()

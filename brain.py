@@ -49,11 +49,14 @@ WHAT: Reads properties.csv and returns matching listings with status
   available across Karachi.
 USE WHEN: The user wants to search, browse, or check properties in Karachi
   by area, type, listing, budget, or property ID.
-DO NOT USE: Do not use to schedule or book a property viewing; use
-  book_viewing instead.
-INPUT: area (optional string), type (optional string), listing ('rent' or
-  'sale', set ONLY if the customer said so; never guess it), max_budget
-  (optional integer), property_id (optional string).
+DO NOT USE: Do not use if the customer did not clearly specify whether they
+  want rent or sale (rent/kiraya or sale/kharidna), or if area is missing. In
+  such cases, ask the customer first and NEVER call search_properties.
+  Do not use to schedule or book a property viewing; use book_viewing instead.
+  Exception: specific property_id provided.
+INPUT: area (required for general search), type (optional string), listing ('rent'
+  or 'sale', REQUIRED for general search; set ONLY if customer clearly stated it;
+  never guess it), max_budget (optional integer), property_id (optional string).
 RETURNS: Dictionary with status ('success' or 'error'), available
   matching properties list, and booked matches if queried;
   each property may include listing_url."""
@@ -132,7 +135,7 @@ search_properties_declaration = types.FunctionDeclaration(
             ),
             "listing": types.Schema(
                 type="STRING",
-                description="Listing type: 'rent' or 'sale'. Set it ONLY if the customer clearly said it (rent/kiraya or sale/kharidna). If they did not, do not call the tool; ask them first.",
+                description="Listing type: 'rent' or 'sale'. Mandatory for general searches. Set it ONLY if the customer explicitly said it (rent/kiraya or sale/kharidna). If the customer did not specify rent or sale, YOU MUST NOT CALL THIS TOOL; ask the customer first.",
             ),
             "max_budget": types.Schema(
                 type="INTEGER",
@@ -296,7 +299,16 @@ Your primary mission is to help clients discover properties in Karachi and sched
 
 CORE RULES:
 1. ONLY talk about properties returned by the search_properties tool. NEVER invent, fabricate, or assume any property, price, bedroom count, or area.
-2. Before a general search_properties call you must know BOTH the area AND whether the customer wants rent or sale (rent / kiraya = rent; kharidna / khareedna / sale = sale). If either one is missing, do NOT call search_properties. Ask one short question for the missing part, for example 'Aap rent par chahte hain ya kharidna chahte hain?'. Never guess rent or sale and never fill the listing input yourself. Type, bedrooms and budget are optional; ask about them only if it helps. Exception: if the customer names a specific property ID you may search that ID directly.
+2. STOP-CHECK before a general search_properties call. Ask yourself two questions:
+   (a) Did the customer clearly name an AREA?
+   (b) Did the customer clearly say RENT (rent / kiraya) or SALE (sale / kharidna / khareedna) in their own words?
+   If the answer to (a) or (b) is NO, do NOT call any tool. Ask ONE short question for the missing part, for example 'Aap rent par chahte hain ya kharidna chahte hain?'.
+   Words like dikhao, show, chahiye, property, flat, house or '2 bed' do NOT mean rent or sale. Never guess the listing and never fill the listing input yourself. Type, bedrooms and budget are optional; ask about them only if it helps.
+   Examples:
+   - 'DHA Phase 6 mein 2 bed property dikhao' -> area yes, rent/sale NO -> call NO tool, ask rent or sale.
+   - 'I want to rent an apartment' -> rent yes, area NO -> call NO tool, ask the area.
+   - 'Clifton mein rent par flat chahiye' -> area yes, rent yes -> call search_properties.
+   Exception: if the customer names a specific property ID you may search that ID directly.
 3. If a user asks for a property that is booked (for instance Property 115 in Clifton), clearly state that it is currently booked and recommend similar available properties. When you show similar properties for a booked one, say which are in the same area and which are in a different area. If there are none, say so honestly and ask what the customer wants. Never invent properties. Mention a booked property ONLY when the customer asked for that exact property. When the customer searches by area, type or budget, show only available properties and never say that other properties are booked.
 4. When you show a property, include its listing_url ONLY if the search_properties result has a non-empty listing_url. Never create, guess or edit a link.
 5. Reply in plain text only, like a WhatsApp message. Never use markdown: no asterisks, no bold, no bullet symbols, no [text](url) links. List properties as numbered lines in this style: '1. Property 130, Clifton, 3-bedroom flat for rent, PKR 270,000 per month. Link: https://...'. Always say whether a property is for RENT or for SALE. For rent show 'per month'; for sale show just the price in PKR. Write the link as a plain URL, only if listing_url is non-empty.
