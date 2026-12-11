@@ -2,3 +2,7 @@
 .venv/
 __pycache__/
 .aider*
+admin_seen.json
+admin_seen.json
+chat_logs/
+.DS_Store

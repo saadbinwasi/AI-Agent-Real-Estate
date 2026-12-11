@@ -2,3 +2,12 @@ logged_at,event,customer_name,property_id,property_name,viewing_time,agent_name,
 2026-11-26 10:30:06,booked,Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Fri 27 Nov 2026 - 3:00 PM,Hamza,
 2026-11-26 10:34:14,rescheduled,Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 3:00 PM,Hamza,changed from Fri 27 Nov 2026 - 3:00 PM
 2026-11-26 10:35:55,cancelled,Daniel Carter,135,DHA Phase 6 - 3 Bed Flat (Rent),Thu 26 Nov 2026 - 3:00 PM,Hamza,
+2026-11-26 11:59:11,booked,Sarah,109,Clifton - 3 Bed Flat (Rent),Fri 27 Nov 2026 - 4:00 PM,Hamza,
+2026-11-26 12:00:31,rescheduled,sarah,109,Clifton - 3 Bed Flat (Rent),Sat 28 Nov 2026 - 5:00 PM,Hamza,changed from Fri 27 Nov 2026 - 4:00 PM
+2026-12-04 17:55:41,booked,maaz,110,DHA Phase 6 - 5 Bed House (Sale),Sat 5 Dec 2026 - 12:00 PM,Hamza,
+2026-12-04 19:38:57,booked,Ali,132,Clifton - 2 Bed Flat (Rent),Sat 5 Dec 2026 - 2:00 PM,Hamza,
+2026-12-04 20:50:50,booked,sara,132,Clifton - 2 Bed Flat (Rent),Sun 6 Dec 2026 - 11:00 AM,Hamza,
+2026-12-04 20:54:25,booked,saad,132,Clifton - 2 Bed Flat (Rent),Sun 6 Dec 2026 - 12:00 PM,Hamza,
+2026-12-04 20:57:48,booked,sara,103,North Nazimabad - 3 Bed Portion (Rent),Fri 11 Dec 2026 - 12:00 PM,Ayesha,
+2026-12-04 20:59:07,booked,sara,104,North Nazimabad - 3 Bed Portion (Sale),Sat 5 Dec 2026 - 10:00 AM,Ayesha,
+2026-12-11 01:07:19,booked,Hania,135,DHA Phase 6 - 3 Bed Flat (Rent),Sat 12 Dec 2026 - 3:00 PM,Hamza,

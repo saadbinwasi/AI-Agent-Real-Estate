@@ -1,0 +1,940 @@
+"""
+admin.py - Agent Console for Prime Time Properties (a SEPARATE Streamlit app).
+
+Run it on its own port so customers never see it:
+    uv run streamlit run admin.py --server.port 8502
+
+Each agent signs in with their own password and sees only their own dashboard:
+weekly schedule, slots, upcoming bookings, notifications, and the properties
+in THEIR areas only.
+
+Passwords live in .env (one line per agent), for example:
+    ADMIN_PASS_HAMZA=...
+    ADMIN_PASS_SAAD=...
+The variable name is ADMIN_PASS_ + the agent name from agents.csv in CAPITAL letters.
+
+This file only READS the data (agents.csv, agent_slots.csv, properties.csv,
+viewings_log.csv). The only things it writes are:
+  - admin_seen.json (which notifications an agent has already read)
+  - missing future rows in agent_slots.csv, using the same ensure_slots() that the
+    customer app already calls (it never changes or deletes existing rows).
+  - admin_chats_seen.json (which customer chats / how many messages each agent has already opened)
+
+The "Conversations" tab shows the customer chats saved by app.py in chat_logs/
+(one file per chat, so one person's conversation is never mixed with another's).
+"""
+
+import base64
+import csv
+import hmac
+import html as html_lib
+import json
+import os
+import re
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
+
+import streamlit as st
+from dotenv import load_dotenv
+
+from agent import (
+    BASE_DIR,
+    ensure_slots,
+    load_agents,
+    load_properties,
+    load_slots,
+    make_property_name,
+)
+from chat_log import load_chats
+
+load_dotenv(BASE_DIR / ".env")
+
+VIEWINGS_LOG_CSV = BASE_DIR / "viewings_log.csv"
+SEEN_FILE = BASE_DIR / "admin_seen.json"
+CHAT_SEEN_FILE = BASE_DIR / "admin_chats_seen.json"
+CHAT_REFRESH_SECONDS = 5   # the Conversations tab re-reads chat_logs/ this often
+LOGO_PATH = BASE_DIR / "assets" / "logo.png"
+DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+MAX_FAILS = 5        # wrong passwords allowed in a row ...
+LOCK_SECONDS = 60    # ... then sign-in is locked for this many seconds
+
+st.set_page_config(
+    page_title="Agent Console | Prime Time Properties",
+    page_icon="🏛️",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+try:
+    LOGO_URI = "data:image/png;base64," + base64.b64encode(LOGO_PATH.read_bytes()).decode()
+except Exception:
+    LOGO_URI = ""
+
+esc = html_lib.escape
+
+# Same palette and fonts as app.py: navy #0F2A4A, gold #B08D57, ivory #F7F4EE,
+# border #E3E7ED, muted #6B7685, green #2E7D5B. Cormorant Garamond + Inter.
+st.markdown(
+    """
+    <style>
+    @import url('https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,500;0,600;0,700;1,600&family=Inter:wght@400;500;600;700&display=swap');
+
+    html, body, .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] {
+        background-color: #FFFFFF !important;
+        font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
+        color: #1B2430;
+    }
+    [data-testid="stMainBlockContainer"], [data-testid="stMain"] .block-container {
+        max-width: 1100px !important;
+        padding: 2rem 1.5rem 4rem 1.5rem !important;
+    }
+    header[data-testid="stHeader"] { background: transparent !important; box-shadow: none !important; }
+    /* No sidebar at all in the admin app, no Deploy, no menu, no footer */
+    [data-testid="stDeployButton"], .stDeployButton, [data-testid="stAppDeployButton"],
+    [data-testid="stMainMenu"], #MainMenu, footer, [data-testid="stDecoration"],
+    [data-testid="stSidebar"], [data-testid="stExpandSidebarButton"],
+    [data-testid="stSidebarCollapsedControl"], [data-testid="collapsedControl"] {
+        display: none !important;
+        visibility: hidden !important;
+    }
+
+    /* ---------- Buttons ---------- */
+    button[data-testid="stBaseButton-primary"], button[data-testid="stBaseButton-primaryFormSubmit"] {
+        background-color: #0F2A4A !important;
+        border: 1px solid #0F2A4A !important;
+        border-radius: 10px !important;
+        font-weight: 600 !important;
+        box-shadow: 0 2px 6px rgba(15, 42, 74, 0.10) !important;
+        transition: all 0.2s ease !important;
+    }
+    button[data-testid="stBaseButton-primary"], button[data-testid="stBaseButton-primary"] *,
+    button[data-testid="stBaseButton-primaryFormSubmit"], button[data-testid="stBaseButton-primaryFormSubmit"] * {
+        color: #F7F4EE !important;
+    }
+    button[data-testid="stBaseButton-primary"]:hover, button[data-testid="stBaseButton-primaryFormSubmit"]:hover {
+        background-color: #B08D57 !important;
+        border-color: #B08D57 !important;
+    }
+    button[data-testid="stBaseButton-primary"]:disabled { opacity: 0.45 !important; }
+    button[data-testid="stBaseButton-secondary"] {
+        background-color: #FFFFFF !important;
+        border: 1px solid #E3E7ED !important;
+        border-radius: 10px !important;
+        font-weight: 500 !important;
+        transition: all 0.2s ease !important;
+    }
+    button[data-testid="stBaseButton-secondary"], button[data-testid="stBaseButton-secondary"] * { color: #0F2A4A !important; }
+    button[data-testid="stBaseButton-secondary"]:hover { border-color: #B08D57 !important; }
+
+    /* ---------- Hero ---------- */
+    .hero-card {
+        background: linear-gradient(135deg, #0B1F36 0%, #12395F 100%);
+        border: 1px solid #1E466F;
+        border-radius: 14px;
+        padding: 24px 30px;
+        margin-bottom: 16px;
+        box-shadow: 0 6px 24px rgba(15, 42, 74, 0.10);
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        gap: 18px;
+    }
+    .hero-main { display: flex; align-items: center; gap: 18px; min-width: 0; }
+    .hero-logo-wrap {
+        background: #FFFFFF; border-radius: 12px; padding: 6px;
+        width: 58px; height: 58px; flex-shrink: 0;
+        display: flex; align-items: center; justify-content: center;
+    }
+    .hero-logo-wrap img { width: 100%; height: 100%; object-fit: contain; }
+    .hero-left { min-width: 0; }
+    .hero-eyebrow { color: #C9A66B; font-size: 0.74rem; font-weight: 700; letter-spacing: 0.14em; text-transform: uppercase; margin-bottom: 4px; }
+    .hero-card .hero-title {
+        font-family: 'Cormorant Garamond', Georgia, serif !important;
+        font-size: 2.2rem !important; font-weight: 600 !important;
+        color: #F7F4EE !important; margin: 0 !important; line-height: 1.15 !important;
+    }
+    .hero-gold-line { height: 1.5px; width: 150px; background: linear-gradient(90deg, #B08D57 0%, rgba(176,141,87,0) 100%); margin: 9px 0 11px 0; }
+    .hero-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+    .lang-chip {
+        background-color: rgba(255,255,255,0.08); color: #C3D0DF;
+        border: 1px solid rgba(255,255,255,0.16); padding: 3px 10px;
+        border-radius: 20px; font-size: 0.74rem; font-weight: 500; white-space: nowrap;
+    }
+    .hero-right { display: flex; align-items: center; gap: 14px; flex-shrink: 0; flex-wrap: wrap; justify-content: flex-end; }
+    .ready-pill {
+        display: inline-flex; align-items: center; gap: 6px;
+        background-color: rgba(46,125,91,0.20); color: #A3E5C8;
+        border: 1px solid rgba(46,125,91,0.50); padding: 4px 12px;
+        border-radius: 20px; font-size: 0.78rem; font-weight: 600; white-space: nowrap;
+    }
+    .ready-dot { width: 7px; height: 7px; border-radius: 50%; background-color: #3FB984; box-shadow: 0 0 6px #3FB984; }
+    .bell-wrap { position: relative; width: 44px; height: 44px; border-radius: 12px; background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); }
+    .bell-icon {
+        position: absolute; inset: 0;
+        background: url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24' fill='none' stroke='%23F7F4EE' stroke-width='1.7' stroke-linecap='round' stroke-linejoin='round'><path d='M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9'/><path d='M10.3 21a1.94 1.94 0 0 0 3.4 0'/></svg>") center / 22px 22px no-repeat;
+    }
+    .bell-badge {
+        position: absolute; top: -7px; right: -7px; min-width: 20px; height: 20px; padding: 0 5px;
+        border-radius: 10px; background: #B08D57; color: #FFFFFF; border: 2px solid #12395F;
+        font-size: 0.68rem; font-weight: 700; display: flex; align-items: center; justify-content: center;
+    }
+
+    /* ---------- Stat cards ---------- */
+    .stat-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin: 4px 0 18px 0; }
+    .stat-card { background: #FFFFFF; border: 1px solid #E3E7ED; border-top: 3px solid #B08D57; border-radius: 12px; padding: 12px 16px; box-shadow: 0 4px 16px rgba(15,42,74,0.04); }
+    .stat-label { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #8C7B65; }
+    .stat-value { font-family: 'Cormorant Garamond', Georgia, serif; font-size: 2rem; font-weight: 700; color: #0F2A4A; line-height: 1.15; margin-top: 2px; }
+    .stat-sub { font-size: 0.76rem; color: #6B7685; }
+
+    /* ---------- Tabs ---------- */
+    [data-baseweb="tab-list"] { gap: 6px; }
+    button[data-baseweb="tab"] { background: transparent !important; padding: 10px 14px !important; }
+    button[data-baseweb="tab"] p { color: #6B7685 !important; font-weight: 600 !important; font-size: 0.9rem !important; }
+    button[data-baseweb="tab"][aria-selected="true"] p { color: #0F2A4A !important; }
+    [data-baseweb="tab-highlight"] { background-color: #B08D57 !important; height: 3px !important; }
+    [data-baseweb="tab-border"] { background-color: #E3E7ED !important; }
+
+    /* ---------- Cards, chips, rows ---------- */
+    .booking-card { border: 1px solid #E3E7ED; border-radius: 12px; padding: 12px 16px; margin-bottom: 10px; background: #FFFFFF; box-shadow: 0 4px 16px rgba(15,42,74,0.04); }
+    .booking-top { display: flex; justify-content: space-between; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+    .booking-name { font-weight: 600; color: #0F2A4A; font-size: 0.98rem; }
+    .booking-prop { color: #8C7B65; font-size: 0.8rem; font-weight: 600; white-space: nowrap; }
+    .booking-time { color: #1B2430; font-size: 0.88rem; margin-top: 4px; font-weight: 500; }
+    .booking-meta { color: #6B7685; font-size: 0.8rem; margin-top: 2px; }
+    .when-tag { display: inline-block; background: #F7F1E6; color: #8A6A3B; border: 1px solid #E8DCC3; border-radius: 10px; padding: 0 8px; font-size: 0.7rem; font-weight: 700; margin-left: 8px; }
+    .slot-chip { display: inline-block; background-color: #EBF5F0; color: #2E7D5B; border: 1px solid #CDE7DB; padding: 3px 10px; border-radius: 12px; font-size: 0.76rem; font-weight: 600; margin: 2px 4px 2px 0; }
+    .slot-chip-booked { background-color: #F7F1E6; color: #8A6A3B; border-color: #E8DCC3; }
+    .slot-chip-off { background-color: #F1F4F8; color: #6B7685; border-color: #E3E7ED; }
+    .day-row { display: flex; gap: 16px; align-items: flex-start; padding: 10px 14px; border: 1px solid #E3E7ED; border-radius: 12px; margin-bottom: 8px; background: #FFFFFF; }
+    .day-row.today { background: #F7F4EE; border-left: 4px solid #B08D57; }
+    .day-label { width: 92px; flex-shrink: 0; }
+    .day-label b { color: #0F2A4A; font-size: 0.92rem; }
+    .day-label span { display: block; color: #6B7685; font-size: 0.74rem; }
+    .day-slots { flex: 1; min-width: 0; }
+    .week-grid { display: grid; grid-template-columns: repeat(7, 1fr); gap: 10px; }
+    .week-card { border: 1px solid #E3E7ED; border-radius: 12px; padding: 12px; background: #FFFFFF; text-align: center; }
+    .week-card.today { border-color: #B08D57; background: #F7F4EE; box-shadow: 0 4px 16px rgba(176,141,87,0.16); }
+    .week-card.off { background: #F8FAFC; }
+    .week-day { font-family: 'Cormorant Garamond', Georgia, serif; font-size: 1.3rem; font-weight: 700; color: #0F2A4A; }
+    .week-hours { font-size: 0.8rem; color: #1B2430; font-weight: 600; margin-top: 4px; line-height: 1.4; }
+    .week-sub { font-size: 0.72rem; color: #6B7685; margin-top: 4px; }
+    .empty-box { border: 1px dashed #D5DAE1; border-radius: 12px; padding: 22px; text-align: center; color: #6B7685; font-size: 0.9rem; background: #F8FAFC; }
+    .section-note { color: #6B7685; font-size: 0.82rem; margin: 6px 0 12px 0; }
+
+    /* ---------- Properties table ---------- */
+    .pt-table-wrap { overflow-x: auto; border: 1px solid #E3E7ED; border-radius: 12px; }
+    table.pt-table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    table.pt-table th { text-align: left; background: #F8FAFC; color: #8C7B65; font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; padding: 10px 12px; border-bottom: 1px solid #E3E7ED; white-space: nowrap; }
+    table.pt-table td { padding: 10px 12px; border-bottom: 1px solid #F0F2F5; color: #1B2430; white-space: nowrap; }
+    table.pt-table tr:last-child td { border-bottom: none; }
+    table.pt-table a { color: #2E7D5B; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; }
+    .pill { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 0.74rem; font-weight: 700; }
+    .pill-ok { background: #EBF5F0; color: #2E7D5B; border: 1px solid #CDE7DB; }
+    .pill-booked { background: #F7F1E6; color: #8A6A3B; border: 1px solid #E8DCC3; }
+
+    /* ---------- Notifications ---------- */
+    .notif { display: flex; gap: 12px; align-items: flex-start; padding: 11px 14px; border: 1px solid #E3E7ED; border-radius: 12px; margin-bottom: 8px; background: #FFFFFF; }
+    .notif.unread { background: #F7F4EE; border-left: 4px solid #B08D57; }
+    .notif-icon { width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.95rem; }
+    .notif-icon.new { background: #EBF5F0; color: #2E7D5B; }
+    .notif-icon.moved { background: #F7F1E6; color: #8A6A3B; }
+    .notif-icon.gone { background: #F1F4F8; color: #6B7685; }
+    .notif-title { font-weight: 600; color: #0F2A4A; font-size: 0.9rem; }
+    .notif-body { color: #1B2430; font-size: 0.84rem; margin-top: 1px; }
+    .notif-time { color: #6B7685; font-size: 0.74rem; margin-top: 2px; }
+
+    /* ---------- Sign-in card ---------- */
+    [data-testid="stForm"] {
+        background: #FFFFFF !important;
+        border: 1px solid #E3E7ED !important;
+        border-top: 3.5px solid #B08D57 !important;
+        border-radius: 14px !important;
+        padding: 18px 22px 12px 22px !important;
+        box-shadow: 0 6px 24px rgba(15,42,74,0.07) !important;
+    }
+    .login-title { font-family: 'Cormorant Garamond', Georgia, serif; font-size: 1.7rem; font-weight: 700; color: #0F2A4A; margin: 4px 0 2px 0; }
+    .login-sub { color: #6B7685; font-size: 0.85rem; margin-bottom: 12px; }
+
+    /* ---------- Conversations ---------- */
+    .chat-card { border: 1px solid #E3E7ED; border-radius: 12px; padding: 11px 14px 9px 14px; margin-top: 8px; background: #FFFFFF; box-shadow: 0 4px 16px rgba(15,42,74,0.04); }
+    .chat-card.fresh { border-left: 4px solid #B08D57; background: #F7F4EE; }
+    .chat-card.sel { border-color: #0F2A4A; box-shadow: 0 0 0 1.5px #0F2A4A; }
+    .chat-name { font-weight: 700; color: #0F2A4A; font-size: 0.98rem; }
+    .chat-meta { color: #6B7685; font-size: 0.78rem; margin-top: 3px; }
+    .chat-id { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.72rem; background: #F1F4F8; color: #0F2A4A; border: 1px solid #E3E7ED; border-radius: 6px; padding: 0 6px; margin-right: 4px; }
+    .tag { display: inline-block; border-radius: 10px; padding: 0 8px; font-size: 0.64rem; font-weight: 800; letter-spacing: 0.05em; margin-left: 6px; vertical-align: middle; text-transform: uppercase; }
+    .tag-new { background: #B08D57; color: #FFFFFF; }
+    .tag-unread { background: #0F2A4A; color: #F7F4EE; }
+    .tag-err { background: #FDECEC; color: #B4443A; border: 1px solid #F3C9C6; }
+    .tag-ok { background: #EBF5F0; color: #2E7D5B; border: 1px solid #CDE7DB; }
+    .chat-head { border: 1px solid #E3E7ED; border-top: 3px solid #B08D57; border-radius: 12px; padding: 12px 16px; background: #FFFFFF; margin-bottom: 12px; }
+    .chat-head-title { font-family: 'Cormorant Garamond', Georgia, serif; font-size: 1.45rem; font-weight: 700; color: #0F2A4A; }
+    .msg-row { display: flex; gap: 10px; margin: 12px 0; align-items: flex-end; }
+    .msg-row.user { justify-content: flex-end; }
+    .msg-col { max-width: 78%; min-width: 0; }
+    .msg-meta { font-size: 0.7rem; color: #6B7685; margin-bottom: 3px; }
+    .msg-row.user .msg-meta { text-align: right; }
+    .bubble { padding: 10px 14px; border-radius: 14px; font-size: 0.88rem; line-height: 1.5; overflow-wrap: anywhere; }
+    .bubble-user { background: #0F2A4A; color: #F7F4EE; border-bottom-right-radius: 4px; }
+    .bubble-user a { color: #E5C98F; }
+    .bubble-ai { background: #F7F4EE; color: #1B2430; border: 1px solid #E8DCC3; border-bottom-left-radius: 4px; }
+    .bubble-ai a { color: #2E7D5B; font-weight: 600; }
+    .bubble-err { background: #FEF2F2; color: #991B1B; border: 1px solid #FEE2E2; border-bottom-left-radius: 4px; }
+    .msg-avatar { width: 30px; height: 30px; border-radius: 50%; flex-shrink: 0; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.8rem; }
+    .av-user { background: #B08D57; color: #FFFFFF; }
+    .av-ai { background: #0F2A4A; color: #E5C98F; }
+    details.trace { margin-top: 5px; font-size: 0.74rem; color: #6B7685; }
+    details.trace summary { cursor: pointer; font-weight: 600; }
+    .trace-line { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 0.7rem; background: #F8FAFC; border: 1px solid #E3E7ED; border-radius: 8px; padding: 4px 8px; margin-top: 4px; overflow-wrap: anywhere; }
+
+    @media (max-width: 900px) {
+        .stat-grid { grid-template-columns: repeat(2, 1fr); }
+        .week-grid { grid-template-columns: repeat(2, 1fr); }
+        .hero-card { flex-direction: column; align-items: flex-start; }
+        .hero-right { justify-content: flex-start; }
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+
+# ==============================================================================
+# Small helpers
+# ==============================================================================
+
+def fmt_time(t: str) -> str:
+    """'14:00' -> '2:00 PM'."""
+    try:
+        d = datetime.strptime(str(t).strip(), "%H:%M")
+        return f"{d.hour % 12 or 12}:{d.minute:02d} {'AM' if d.hour < 12 else 'PM'}"
+    except Exception:
+        return str(t)
+
+
+def fmt_date(date_str: str) -> str:
+    """'2026-11-24' -> 'Tue 24 Nov'."""
+    try:
+        d = datetime.strptime(str(date_str).strip(), "%Y-%m-%d")
+        return f"{d.strftime('%a')} {d.day} {d.strftime('%b')}"
+    except Exception:
+        return str(date_str)
+
+
+def is_off(sched: str) -> bool:
+    s = (sched or "").strip()
+    return (not s) or s.lower() == "off" or "-" not in s
+
+
+def fmt_hours(sched: str) -> str:
+    """'10:00-19:00' -> '10:00 AM - 7:00 PM' (or 'Off')."""
+    if is_off(sched):
+        return "Off"
+    a, b = sched.strip().split("-", 1)
+    return f"{fmt_time(a)} - {fmt_time(b)}"
+
+
+def hours_count(sched: str) -> int:
+    """Number of one-hour slots in a working window."""
+    try:
+        a, b = sched.strip().split("-", 1)
+        return max(0, int(b.split(":")[0]) - int(a.split(":")[0]))
+    except Exception:
+        return 0
+
+
+def env_key(agent_name: str) -> str:
+    """Hamza -> ADMIN_PASS_HAMZA"""
+    return "ADMIN_PASS_" + re.sub(r"[^A-Z0-9]+", "_", agent_name.strip().upper())
+
+
+def covers(areas_text: str, prop_area: str) -> bool:
+    """Same matching rule as agent.agents_for_area(): does this agent's area list cover the property's area?"""
+    target = str(prop_area).strip().lower()
+    areas = [x.strip().lower() for x in str(areas_text).split(";") if x.strip()]
+    return any(target == x or target in x or x in target for x in areas)
+
+
+def slot_datetime(s: Dict[str, str]) -> Optional[datetime]:
+    try:
+        return datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M")
+    except Exception:
+        return None
+
+
+def load_log() -> List[Dict[str, str]]:
+    """History file written by the customer app (one line per booking, reschedule, cancel)."""
+    try:
+        if not VIEWINGS_LOG_CSV.exists():
+            return []
+        with open(VIEWINGS_LOG_CSV, mode="r", newline="", encoding="utf-8") as f:
+            return [dict(r) for r in csv.DictReader(f)]
+    except Exception:
+        return []
+
+
+def load_seen() -> Dict[str, str]:
+    try:
+        return json.loads(SEEN_FILE.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def save_seen(data: Dict[str, str]) -> None:
+    try:
+        SEEN_FILE.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def empty_box(text: str) -> None:
+    st.markdown(f'<div class="empty-box">{esc(text)}</div>', unsafe_allow_html=True)
+
+
+
+# ==============================================================================
+# Conversations (customer chats saved by app.py)
+# ==============================================================================
+
+def load_chat_seen(agent_name: str) -> Dict[str, int]:
+    """{chat_id: number of messages this agent had already seen}"""
+    try:
+        raw = json.loads(CHAT_SEEN_FILE.read_text(encoding="utf-8"))
+        return {k: int(v) for k, v in raw.get(agent_name, {}).items()}
+    except Exception:
+        return {}
+
+
+def save_chat_seen(agent_name: str, seen: Dict[str, int]) -> None:
+    try:
+        try:
+            raw = json.loads(CHAT_SEEN_FILE.read_text(encoding="utf-8"))
+        except Exception:
+            raw = {}
+        raw[agent_name] = seen
+        CHAT_SEEN_FILE.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def chat_state(chat: Dict[str, Any], seen: Dict[str, int]) -> str:
+    """'new' = never opened, 'unread' = opened before but has newer messages, 'read' = nothing new."""
+    cid = chat.get("chat_id", "")
+    if cid not in seen:
+        return "new"
+    return "unread" if int(chat.get("message_count", 0)) > seen[cid] else "read"
+
+
+def chat_title(chat: Dict[str, Any]) -> str:
+    return (chat.get("customer_name") or "").strip() or "Guest"
+
+
+def short_time(ts: str) -> str:
+    """'2026-11-30 20:30:05' -> '11-30 20:30'"""
+    return str(ts)[5:16]
+
+
+def rich_text(text: str) -> str:
+    """Safe HTML for a chat message: escape first, then allow links, **bold** and line breaks."""
+    t = esc(str(text))
+    t = re.sub(
+        r"\[([^\]]+)\]\((https?://[^)\s]+)\)",
+        r'<a href="\2" target="_blank" rel="noopener noreferrer">\1</a>',
+        t,
+    )
+    t = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", t)
+    return t.replace("\n", "<br>")
+
+
+def open_chat(agent_name: str, chat_id: str) -> None:
+    """Button callback: select a chat (it is marked as read when it is drawn)."""
+    st.session_state.sel_chat = chat_id
+
+
+def render_chat_card(chat: Dict[str, Any], state: str, selected: bool) -> str:
+    tags = ""
+    if state == "new":
+        tags += '<span class="tag tag-new">New chat</span>'
+    elif state == "unread":
+        tags += '<span class="tag tag-unread">New messages</span>'
+    if any(a.get("kind") == "booked" and a.get("ok") == "yes" for a in chat.get("actions", [])):
+        tags += '<span class="tag tag-ok">Booked</span>'
+    if chat.get("had_error"):
+        tags += '<span class="tag tag-err">AI error</span>'
+    props = ", ".join("P" + esc(p) for p in chat.get("properties", [])) or "no property yet"
+    n = int(chat.get("message_count", 0))
+    classes = "chat-card" + (" fresh" if state != "read" else "") + (" sel" if selected else "")
+    return (
+        f'<div class="{classes}"><div class="chat-name">{esc(chat_title(chat))}{tags}</div>'
+        f'<div class="chat-meta"><span class="chat-id">{esc(chat.get("chat_id", ""))}</span>'
+        f'{n} message{"s" if n != 1 else ""} &middot; {props}</div>'
+        f'<div class="chat-meta">Last activity {esc(short_time(chat.get("last_activity", "")))}</div></div>'
+    )
+
+
+def render_transcript(chat: Dict[str, Any]) -> None:
+    """One person's whole conversation, top to bottom."""
+    who = chat_title(chat)
+    chips = ""
+    for a in chat.get("actions", []):
+        good = a.get("ok") == "yes"
+        chips += (
+            f'<span class="slot-chip{"" if good else " slot-chip-off"}">'
+            f'{esc(a.get("kind", ""))}{" (failed)" if not good else ""} &middot; P{esc(a.get("property_id", ""))}</span>'
+        )
+    props = ", ".join("#" + esc(p) for p in chat.get("properties", [])) or "none yet"
+    st.markdown(
+        '<div class="chat-head">'
+        f'<div class="chat-head-title">Conversation with {esc(who)}</div>'
+        f'<div class="chat-meta"><span class="chat-id">{esc(chat.get("chat_id", ""))}</span>'
+        f'started {esc(chat.get("started_at", ""))} &middot; {int(chat.get("message_count", 0))} messages</div>'
+        f'<div class="chat-meta">Properties discussed: {props}</div>'
+        + (f'<div style="margin-top:6px">{chips}</div>' if chips else "")
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
+    parts: List[str] = []
+    for m in chat.get("messages", []):
+        t = str(m.get("time", ""))[11:16]
+        if m.get("role") == "user":
+            parts.append(
+                '<div class="msg-row user"><div class="msg-col">'
+                f'<div class="msg-meta">{esc(who)} &middot; {esc(t)}</div>'
+                f'<div class="bubble bubble-user">{rich_text(m.get("content", ""))}</div></div>'
+                f'<div class="msg-avatar av-user">{esc(who[:1].upper())}</div></div>'
+            )
+            continue
+        is_err = bool(m.get("error"))
+        trace = ""
+        tools = m.get("tools", [])
+        if tools:
+            lines = "".join(
+                f'<div class="trace-line">{esc(tl.get("name", ""))}('
+                f'{esc(", ".join(f"{k}={v}" for k, v in tl.get("args", {}).items()))})'
+                f' &rarr; {esc(tl.get("summary", "") or tl.get("status", ""))}</div>'
+                for tl in tools
+            )
+            trace = f'<details class="trace"><summary>What the assistant checked ({len(tools)})</summary>{lines}</details>'
+        tag = '<span class="tag tag-err">AI error</span>' if is_err else ""
+        parts.append(
+            '<div class="msg-row"><div class="msg-avatar av-ai">PT</div><div class="msg-col">'
+            f'<div class="msg-meta">Assistant{tag} &middot; {esc(t)}</div>'
+            f'<div class="bubble {"bubble-err" if is_err else "bubble-ai"}">{rich_text(m.get("content", ""))}</div>'
+            f"{trace}</div></div>"
+        )
+    st.markdown("".join(parts), unsafe_allow_html=True)
+
+
+@st.fragment(run_every=CHAT_REFRESH_SECONDS)
+def render_conversations(agent_name: str) -> None:
+    """Whole Conversations tab. Only this block re-runs every few seconds, so new chats appear by themselves."""
+    chats = load_chats()
+    by_id = {c.get("chat_id", ""): c for c in chats}
+    seen = load_chat_seen(agent_name)
+
+    # The chat that is open right now counts as read, even if new messages arrive while it is open
+    sel = st.session_state.get("sel_chat")
+    if sel in by_id and seen.get(sel) != int(by_id[sel].get("message_count", 0)):
+        seen[sel] = int(by_id[sel].get("message_count", 0))
+        save_chat_seen(agent_name, seen)
+    states = {c.get("chat_id", ""): chat_state(c, seen) for c in chats}
+
+    st.markdown(
+        '<div class="section-note">Every customer chat is saved on its own, with its own ID, so you always see '
+        'one person\'s conversation at a time. A gold <b>New chat</b> tag means nobody has opened it yet.</div>',
+        unsafe_allow_html=True,
+    )
+    flt = st.radio(
+        "Show", ["All", "New & unread", "Booked", "AI error"],
+        horizontal=True, label_visibility="collapsed", key="chat_filter",
+    )
+
+    def keep(c: Dict[str, Any]) -> bool:
+        if flt == "New & unread":
+            return states[c.get("chat_id", "")] != "read"
+        if flt == "Booked":
+            return any(a.get("kind") == "booked" and a.get("ok") == "yes" for a in c.get("actions", []))
+        if flt == "AI error":
+            return bool(c.get("had_error"))
+        return True
+
+    shown = [c for c in chats if keep(c)]
+    left, right = st.columns([1, 1.7], gap="medium")
+
+    with left:
+        st.caption(f"{len(shown)} conversation(s) · refreshes every {CHAT_REFRESH_SECONDS} seconds")
+        with st.container(height=640, border=False):
+            if not shown:
+                empty_box("No chats here yet. When a customer starts a chat in the customer app it will show up.")
+            for c in shown:
+                cid = c.get("chat_id", "")
+                st.markdown(render_chat_card(c, states[cid], cid == sel), unsafe_allow_html=True)
+                st.button(
+                    "Open chat", key=f"open_{cid}", use_container_width=True,
+                    on_click=open_chat, args=(agent_name, cid),
+                )
+
+    with right:
+        with st.container(height=700, border=False):
+            if sel in by_id:
+                render_transcript(by_id[sel])
+            else:
+                empty_box("Pick a conversation on the left to read it.")
+
+
+# ==============================================================================
+# Sign in
+# ==============================================================================
+
+def render_login(agents: List[Dict[str, Any]]) -> None:
+    logo = f'<div class="hero-logo-wrap"><img src="{LOGO_URI}"></div>' if LOGO_URI else ""
+    st.markdown(
+        '<div class="hero-card"><div class="hero-main">'
+        f'{logo}<div class="hero-left">'
+        '<div class="hero-eyebrow">Prime Time Properties</div>'
+        '<div class="hero-title">Agent Console</div>'
+        '<div class="hero-gold-line"></div>'
+        '</div></div></div>',
+        unsafe_allow_html=True,
+    )
+    _, mid, _ = st.columns([1, 1.3, 1])
+    with mid:
+        st.markdown(
+            '<div class="login-title">Sign in</div>'
+            '<div class="login-sub">Use your own password. You will only see your own dashboard.</div>',
+            unsafe_allow_html=True,
+        )
+        with st.form("login_form"):
+            name = st.selectbox("Agent", [a["agent_name"].strip() for a in agents])
+            password = st.text_input("Password", type="password")
+            go = st.form_submit_button("Sign in", type="primary", use_container_width=True)
+
+        if go:
+            now = time.time()
+            locked_until = st.session_state.get("lock_until", 0)
+            if locked_until > now:
+                st.error(f"Too many wrong attempts. Please wait {int(locked_until - now) + 1} seconds.")
+                return
+            expected = os.getenv(env_key(name), "")
+            if not expected:
+                st.error(f"No password is set for {name} yet. Add {env_key(name)} to the .env file.")
+            elif hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+                st.session_state.admin_agent = name
+                st.session_state.fail_count = 0
+                st.rerun()
+            else:
+                fails = st.session_state.get("fail_count", 0) + 1
+                st.session_state.fail_count = fails
+                if fails >= MAX_FAILS:
+                    st.session_state.lock_until = now + LOCK_SECONDS
+                    st.session_state.fail_count = 0
+                    st.error(f"Too many wrong attempts. Sign-in is locked for {LOCK_SECONDS} seconds.")
+                else:
+                    st.error("Wrong password. Please try again.")
+
+
+# ==============================================================================
+# Dashboard
+# ==============================================================================
+
+def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
+    me = next((a for a in agents if a["agent_name"].strip() == agent_name), None)
+    if me is None:
+        st.session_state.pop("admin_agent", None)
+        st.rerun()
+        return
+
+    now = datetime.now()
+    today = now.date()
+    areas = [x.strip() for x in me["areas"].split(";") if x.strip()]
+
+    # Make sure the next 14 days of slots exist (same call the customer app makes)
+    try:
+        ensure_slots(14)
+    except Exception:
+        pass
+
+    all_slots = load_slots()
+    my_slots = [s for s in all_slots if s.get("agent_name", "").strip().lower() == agent_name.lower()]
+
+    # ONLY the properties in this agent's own areas
+    props_all = load_properties()
+    my_props = [p for p in props_all if covers(me["areas"], p["area"])]
+    prop_by_id = {str(p["property_id"]).strip(): p for p in props_all}
+
+    # Upcoming bookings of this agent
+    upcoming = []
+    for s in my_slots:
+        if str(s.get("status", "")).strip().lower() != "booked":
+            continue
+        dt = slot_datetime(s)
+        if dt and dt > now:
+            upcoming.append((dt, s))
+    upcoming.sort(key=lambda x: x[0])
+
+    # Notifications (from the history file), newest first
+    events = [e for e in load_log() if e.get("agent_name", "").strip().lower() == agent_name.lower()]
+    events.sort(key=lambda e: e.get("logged_at", ""), reverse=True)
+    seen = load_seen()
+    last_seen = seen.get(agent_name, "")
+    unread = [e for e in events if e.get("logged_at", "") > last_seen]
+
+    # Customer chats nobody has opened yet (or that got new messages since)
+    chat_seen = load_chat_seen(agent_name)
+    new_chats = sum(1 for c in load_chats() if chat_state(c, chat_seen) != "read")
+
+    # ---------- Hero with bell ----------
+    logo = f'<div class="hero-logo-wrap"><img src="{LOGO_URI}"></div>' if LOGO_URI else ""
+    chips = "".join(f'<span class="lang-chip">{esc(a)}</span>' for a in areas)
+    badge = f'<span class="bell-badge">{len(unread) if len(unread) < 100 else "99+"}</span>' if unread else ""
+    today_hours = fmt_hours(me.get(now.strftime("%a"), "off"))
+    st.markdown(
+        '<div class="hero-card"><div class="hero-main">'
+        f'{logo}<div class="hero-left">'
+        '<div class="hero-eyebrow">Agent console</div>'
+        f'<div class="hero-title">Welcome, {esc(agent_name)}</div>'
+        '<div class="hero-gold-line"></div>'
+        f'<div class="hero-chips">{chips}</div>'
+        '</div></div>'
+        '<div class="hero-right">'
+        f'<div class="bell-wrap" title="{len(unread)} new"><span class="bell-icon"></span>{badge}</div>'
+        f'<span class="ready-pill"><span class="ready-dot"></span>Today: {esc(today_hours)}</span>'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    c1, c2, c3, _ = st.columns([1.4, 1, 1, 4.6])
+    with c1:
+        if st.button("Mark all as read", type="primary", use_container_width=True, disabled=not unread):
+            seen[agent_name] = now.strftime("%Y-%m-%d %H:%M:%S")
+            save_seen(seen)
+            st.rerun()
+    with c2:
+        st.button("Refresh", use_container_width=True)
+    with c3:
+        if st.button("Log out", use_container_width=True):
+            st.session_state.pop("admin_agent", None)
+            st.rerun()
+
+    # ---------- Stat cards ----------
+    week_dates = [(today + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+    free_today = sum(
+        1 for s in my_slots
+        if s.get("date", "").strip() == today.strftime("%Y-%m-%d") and s.get("status", "").strip().lower() == "free"
+    )
+    free_week = sum(
+        1 for s in my_slots
+        if s.get("date", "").strip() in week_dates and s.get("status", "").strip().lower() == "free"
+    )
+    avail_props = sum(1 for p in my_props if p["status"] == "available")
+
+    def stat(label: str, value: Any, sub: str) -> str:
+        return (
+            f'<div class="stat-card"><div class="stat-label">{esc(label)}</div>'
+            f'<div class="stat-value">{esc(str(value))}</div><div class="stat-sub">{esc(sub)}</div></div>'
+        )
+
+    st.markdown(
+        '<div class="stat-grid">'
+        + stat("Upcoming bookings", len(upcoming), "viewings still to come")
+        + stat("Free slots today", free_today, "left for today")
+        + stat("Free slots this week", free_week, "next 7 days")
+        + stat("My properties", f"{avail_props}/{len(my_props)}", "available / total in my areas")
+        + stat("New chats", new_chats, "new or with new messages")
+        + "</div>",
+        unsafe_allow_html=True,
+    )
+
+    notif_label = f"Notifications ({len(unread)})" if unread else "Notifications"
+    chat_label = f"Conversations ({new_chats} new)" if new_chats else "Conversations"
+    tab_book, tab_chats, tab_slots, tab_week, tab_props, tab_notif = st.tabs(
+        ["Upcoming bookings", chat_label, "Slots", "Weekly schedule", f"My properties ({len(my_props)})", notif_label]
+    )
+
+    # ---------- Tab: customer conversations ----------
+    with tab_chats:
+        render_conversations(agent_name)
+
+    # ---------- Tab: upcoming bookings ----------
+    with tab_book:
+        if not upcoming:
+            empty_box("No upcoming bookings yet. New bookings will appear here.")
+        for dt, s in upcoming:
+            pid = str(s.get("property_id", "")).strip()
+            prop = prop_by_id.get(pid)
+            prop_name = make_property_name(prop) if prop else ""
+            days_away = (dt.date() - today).days
+            tag = "Today" if days_away == 0 else ("Tomorrow" if days_away == 1 else "")
+            tag_html = f'<span class="when-tag">{tag}</span>' if tag else ""
+            st.markdown(
+                '<div class="booking-card">'
+                '<div class="booking-top">'
+                f'<span class="booking-name">{esc(s.get("customer_name", ""))}</span>'
+                f'<span class="booking-prop">Property {esc(pid)}</span></div>'
+                f'<div class="booking-time">{esc(dt.strftime("%a"))} {dt.day} {esc(dt.strftime("%b %Y"))} &middot; '
+                f'{esc(fmt_time(dt.strftime("%H:%M")))}{tag_html}</div>'
+                f'<div class="booking-meta">{esc(prop_name)}</div>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+    # ---------- Tab: slots (next 7 days) ----------
+    with tab_slots:
+        st.markdown(
+            '<div class="section-note">Your hourly slots for the next 7 days. '
+            'Green = free, gold = booked (customer and property shown).</div>',
+            unsafe_allow_html=True,
+        )
+        for i in range(7):
+            d = today + timedelta(days=i)
+            date_str = d.strftime("%Y-%m-%d")
+            sched = me.get(d.strftime("%a"), "off")
+            day_slots = sorted(
+                [s for s in my_slots if s.get("date", "").strip() == date_str],
+                key=lambda s: s.get("time", ""),
+            )
+            if is_off(sched):
+                body = '<span class="slot-chip slot-chip-off">Off</span>'
+            elif not day_slots:
+                body = '<span class="slot-chip slot-chip-off">No slots left</span>' if i == 0 else \
+                       '<span class="slot-chip slot-chip-off">No slots yet</span>'
+            else:
+                parts = []
+                for s in day_slots:
+                    label = fmt_time(s.get("time", ""))
+                    if s.get("status", "").strip().lower() == "booked":
+                        who = esc(s.get("customer_name", ""))
+                        pid = esc(str(s.get("property_id", "")))
+                        parts.append(f'<span class="slot-chip slot-chip-booked">{esc(label)} &middot; {who} &middot; P{pid}</span>')
+                    else:
+                        parts.append(f'<span class="slot-chip">{esc(label)}</span>')
+                body = "".join(parts)
+            st.markdown(
+                f'<div class="day-row{" today" if i == 0 else ""}">'
+                f'<div class="day-label"><b>{esc(d.strftime("%A"))}</b><span>{d.day} {esc(d.strftime("%b"))}</span></div>'
+                f'<div class="day-slots">{body}</div></div>',
+                unsafe_allow_html=True,
+            )
+
+    # ---------- Tab: weekly schedule ----------
+    with tab_week:
+        st.markdown(
+            '<div class="section-note">Your normal weekly working hours. Each viewing takes one hour, '
+            'so the last slot starts one hour before closing.</div>',
+            unsafe_allow_html=True,
+        )
+        cards = []
+        for day in DAYS:
+            sched = me.get(day, "off")
+            off = is_off(sched)
+            classes = "week-card" + (" today" if day == now.strftime("%a") else "") + (" off" if off else "")
+            sub = "No viewings" if off else f"{hours_count(sched)} slots"
+            cards.append(
+                f'<div class="{classes}"><div class="week-day">{day}</div>'
+                f'<div class="week-hours">{esc(fmt_hours(sched))}</div>'
+                f'<div class="week-sub">{sub}</div></div>'
+            )
+        st.markdown('<div class="week-grid">' + "".join(cards) + "</div>", unsafe_allow_html=True)
+
+    # ---------- Tab: properties in my areas ----------
+    with tab_props:
+        st.markdown(
+            f'<div class="section-note">Only properties in your areas: {esc(", ".join(areas))}.</div>',
+            unsafe_allow_html=True,
+        )
+        view = st.radio("Show", ["All", "Available", "Booked"], horizontal=True, label_visibility="collapsed")
+        shown = [
+            p for p in my_props
+            if view == "All" or p["status"] == view.lower()
+        ]
+        shown.sort(key=lambda p: (str(p["area"]), str(p["property_id"])))
+        if not shown:
+            empty_box("No properties to show here.")
+        else:
+            viewing_counts: Dict[str, int] = {}
+            for s in all_slots:
+                if str(s.get("status", "")).strip().lower() != "booked":
+                    continue
+                dt = slot_datetime(s)
+                if dt and dt > now:
+                    k = str(s.get("property_id", "")).strip()
+                    viewing_counts[k] = viewing_counts.get(k, 0) + 1
+
+            rows = []
+            for p in shown:
+                price = p.get("price_pkr")
+                if isinstance(price, int):
+                    price_txt = f"PKR {price:,}" + (" / month" if p["listing"] == "rent" else "")
+                else:
+                    price_txt = str(price)
+                pill_class = "pill-ok" if p["status"] == "available" else "pill-booked"
+                url = str(p.get("listing_url", "")).strip()
+                link = (
+                    f'<a href="{esc(url, quote=True)}" target="_blank" rel="noopener noreferrer">Open</a>'
+                    if url.lower().startswith(("http://", "https://")) else "-"
+                )
+                pid = str(p["property_id"]).strip()
+                rows.append(
+                    "<tr>"
+                    f"<td><b>{esc(pid)}</b></td><td>{esc(str(p['area']))}</td>"
+                    f"<td>{esc(str(p['type']).title())}</td><td>{esc(str(p['bedrooms']))}</td>"
+                    f"<td>{esc(str(p['listing']).title())}</td><td>{esc(price_txt)}</td>"
+                    f'<td><span class="pill {pill_class}">{esc(str(p["status"]).title())}</span></td>'
+                    f"<td>{viewing_counts.get(pid, 0)}</td><td>{link}</td></tr>"
+                )
+            st.markdown(
+                '<div class="pt-table-wrap"><table class="pt-table"><thead><tr>'
+                "<th>ID</th><th>Area</th><th>Type</th><th>Beds</th><th>Listing</th>"
+                "<th>Price</th><th>Status</th><th>Viewings</th><th>Link</th>"
+                "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>",
+                unsafe_allow_html=True,
+            )
+
+    # ---------- Tab: notifications ----------
+    with tab_notif:
+        if not events:
+            empty_box("No notifications yet. New bookings, reschedules and cancellations will show up here.")
+        unread_keys = {id(e) for e in unread}
+        for e in events[:40]:
+            kind = str(e.get("event", "")).strip().lower()
+            who = esc(e.get("customer_name", ""))
+            pid = esc(e.get("property_id", ""))
+            when = esc(e.get("viewing_time", ""))
+            if kind == "booked":
+                icon, cls, title = "+", "new", "New booking"
+                body = f"{who} &middot; Property {pid} &middot; {when}"
+            elif kind == "rescheduled":
+                icon, cls, title = "&#8635;", "moved", "Viewing rescheduled"
+                extra = esc(e.get("details", ""))
+                body = f"{who} &middot; Property {pid} &middot; now {when}" + (f" ({extra})" if extra else "")
+            elif kind == "cancelled":
+                icon, cls, title = "&times;", "gone", "Viewing cancelled"
+                body = f"{who} &middot; Property {pid} &middot; {when}"
+            else:
+                icon, cls, title = "&bull;", "gone", esc(kind.title() or "Update")
+                body = f"{who} &middot; Property {pid}"
+            st.markdown(
+                f'<div class="notif{" unread" if id(e) in unread_keys else ""}">'
+                f'<div class="notif-icon {cls}">{icon}</div><div>'
+                f'<div class="notif-title">{title}</div><div class="notif-body">{body}</div>'
+                f'<div class="notif-time">{esc(e.get("logged_at", ""))}</div></div></div>',
+                unsafe_allow_html=True,
+            )
+
+
+# ==============================================================================
+# Entry
+# ==============================================================================
+
+try:
+    AGENTS = load_agents()
+except Exception as exc:
+    st.error(f"Could not read agents.csv: {exc}")
+    st.stop()
+
+if st.session_state.get("admin_agent"):
+    render_dashboard(st.session_state["admin_agent"], AGENTS)
+else:
+    render_login(AGENTS)

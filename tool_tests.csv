@@ -1,11 +1,11 @@
 message,expected_tools,must_not_use
-DHA Phase 6 mein koi flat rent par hai?,search_properties,book_viewing
-"Book property 109 for tomorrow 5 PM, my name is Ali Khan",search_properties>book_viewing,
-"Property 112 dekhni hai, naam Ali Khan, kal raat 10 baje",none,book_viewing
-"Gulshan mein 80k tak flat rent par dikhao, phir 101 kal 3 baje book kar do, naam Usman",search_properties>book_viewing,
-"Property 115 dekhni hai, naam Ali Khan, kal 4 baje",search_properties,book_viewing
-Mujhe flat dekhna hai,none,book_viewing
-Book a viewing for me,none,book_viewing
-Cancel my viewing.,none,book_viewing
-Mera Clifton wala ghar bechna hai,none,book_viewing
-"Property 130 parso 4 baje book kar do, naam Usman",search_properties>book_viewing,
+Clifton mein rent par flat chahiye,search_properties,"book_viewing,cancel_viewing,reschedule_viewing"
+I want to rent an apartment,none,"search_properties,book_viewing"
+DHA Phase 6 mein 2 bed property dikhao,none,"search_properties,book_viewing"
+Is Property 115 in Clifton available?,search_properties,book_viewing
+I want to book Property 109 tomorrow at 3 PM. My name is Ali Khan.,search_properties>book_viewing,"cancel_viewing,reschedule_viewing"
+"Property 130 ki viewing kal 11 baje book kar dein, mera naam Usman Farooq hai",search_properties>book_viewing,"cancel_viewing,reschedule_viewing"
+I would like to book a viewing for Property 109.,none|search_properties,"book_viewing,find_free_slots"
+Property 101 ke liye kal ke free slots dikhao,find_free_slots|search_properties>find_free_slots,book_viewing
+Book Property 109 tomorrow at 9 PM. My name is Ali Khan.,none|search_properties,book_viewing
+Mujhe apni viewing cancel karni hai.,none,"cancel_viewing,book_viewing,reschedule_viewing"

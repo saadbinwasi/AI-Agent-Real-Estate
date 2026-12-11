@@ -42,6 +42,7 @@ from agent import (
     load_properties,
     load_slots,
 )
+from chat_log import new_chat_id, save_chat
 from brain import (
     agent_tools,
     build_system_instruction,
@@ -943,6 +944,17 @@ if "gemini_contents" not in st.session_state:
 if "pending_action" not in st.session_state:
     st.session_state.pending_action = None
 
+# Every chat gets its own id (CH-XXXXXX) so the admin console can show one person's chat on its own
+if "chat_id" not in st.session_state:
+    st.session_state.chat_id = None
+    st.session_state.chat_started_at = ""
+
+
+def persist_chat() -> None:
+    """Save this chat to chat_logs/ so admin.py can show it. Safe: never raises."""
+    if st.session_state.chat_id and st.session_state.messages:
+        save_chat(st.session_state.chat_id, st.session_state.chat_started_at, st.session_state.messages)
+
 # Rule 4 (staff approval) band hai: booking/cancel/reschedule seedha hota hai.
 # Wapas on karne ke liye neeche False ko True kar do.
 st.session_state.rule4_enabled = False
@@ -1322,42 +1334,12 @@ with st.sidebar:
         st.session_state.gemini_contents = []
         st.session_state.pending_action = None
         st.session_state.landing_input = ""
+        st.session_state.chat_id = None
+        st.session_state.chat_started_at = ""
         st.rerun()
 
     # Staff approval before booking (Rule 4) stays always ON: rule4_enabled is initialised to True above.
 
-    st.markdown('<hr class="sidebar-sep">', unsafe_allow_html=True)
-
-    # Free slots: one card per agent, times as green chips
-    today_label = format_date_readable(datetime.now().strftime("%Y-%m-%d"))
-    st.markdown(
-        f'<div class="sidebar-section-heading">Free slots &middot; {today_label}</div>',
-        unsafe_allow_html=True,
-    )
-    free_slots = get_free_slots_data()
-    if free_slots:
-        agents_grouped: Dict[str, List[Dict[str, str]]] = {}
-        for s in free_slots:
-            agents_grouped.setdefault(s["agent"], []).append(s)
-
-        slot_parts = ['<div class="slots-scroll-container">']
-        for ag, slist in agents_grouped.items():
-            name_html = html_lib.escape(str(ag))
-            initial_html = html_lib.escape((str(ag)[:1] or "?").upper())
-            chips_html = "".join(
-                f'<span class="slot-chip">{html_lib.escape(s["time"])}</span>' for s in slist
-            )
-            slot_parts.append(
-                f'<div class="agent-slot-card"><div class="agent-slot-head">'
-                f'<span class="agent-initial">{initial_html}</span>'
-                f'<span class="agent-name">{name_html}</span>'
-                f'<span class="agent-count">{len(slist)} free</span></div>'
-                f'<div class="slot-chips">{chips_html}</div></div>'
-            )
-        slot_parts.append('</div>')
-        st.markdown("".join(slot_parts), unsafe_allow_html=True)
-    else:
-        st.caption("No open slots found for today.")
 
 
 # ==============================================================================
@@ -1432,30 +1414,85 @@ else:
 # UI Pieces 3, 4, 5, 6: Chat Messages & Tool Log
 # ==============================================================================
 
+def _short(text: Any, limit: int = 90) -> str:
+    text = " ".join(str(text or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def describe_tool_for_display(t: Dict[str, Any]) -> Tuple[str, str]:
+    """
+    'What I checked': one friendly line per tool call (display only).
+    Returns (text, state) where state is 'ok', 'fail' or 'info'.
+    """
+    name = str(t.get("name", ""))
+    args = t.get("args", {}) or {}
+    res = t.get("result", {}) or {}
+    status = str(res.get("status", ""))
+    state = "ok" if status == "success" else ("fail" if status == "error" else "info")
+    try:
+        if name == "search_properties":
+            if args.get("property_id"):
+                head = f"Checked Property {args['property_id']}"
+                if status == "error":
+                    tail = _short(res.get("message"))
+                elif res.get("count", 0):
+                    tail = "available"
+                elif res.get("booked_matches"):
+                    similar = len(res.get("similar_available", []) or [])
+                    tail = "already booked" + (f", {similar} similar suggested" if similar else "")
+                    state = "info"
+                else:
+                    tail = "not found"
+                    state = "fail"
+                return f"{head} → {tail}", state
+            bits = [str(args[k]) for k in ("area", "listing", "type") if args.get(k)]
+            if args.get("max_budget"):
+                try:
+                    bits.append(f"under PKR {int(float(args['max_budget'])):,}")
+                except Exception:
+                    pass
+            head = "Searched properties" + (": " + " · ".join(bits) if bits else "")
+            tail = _short(res.get("message")) if status == "error" else f"{res.get('count', 0)} available"
+            return f"{head} → {tail}", state
+        if name == "find_free_slots":
+            head = f"Checked viewing slots for {format_date_readable(args.get('date', ''))}"
+            if args.get("property_id"):
+                head += f" (Property {args['property_id']})"
+            if status == "error":
+                tail = _short(res.get("message"))
+            else:
+                n = len(res.get("slots", []) or [])
+                tail = f"{n} free slot{'s' if n != 1 else ''}" if n else "no free slots"
+            return f"{head} → {tail}", state
+        if name == "book_viewing":
+            head = f"Booking viewing: Property {args.get('property_id', '')} · {format_viewing_readable(args.get('viewing_time', ''))}"
+            tail = "Confirmed" if status == "success" else _short(res.get("message"))
+            return f"{head} → {tail}", state
+        if name == "cancel_viewing":
+            head = f"Cancelling viewing: Property {args.get('property_id', '')}"
+            tail = "Cancelled" if status == "success" else _short(res.get("message"))
+            return f"{head} → {tail}", state
+        if name == "reschedule_viewing":
+            head = (
+                f"Rescheduling viewing: Property {args.get('property_id', '')} → "
+                f"{format_viewing_readable(args.get('new_time', ''))}"
+            )
+            tail = "Rescheduled" if status == "success" else _short(res.get("message"))
+            return f"{head} → {tail}", state
+        if name == "find_my_bookings":
+            head = "Looked up bookings" + (f" for {args['customer_name']}" if args.get("customer_name") else "")
+            tail = _short(res.get("message")) if status == "error" else f"{res.get('count', 0)} upcoming"
+            return f"{head} → {tail}", state
+        if status == "cancelled":
+            return f"{name.replace('_', ' ').capitalize()} → Declined by staff", "info"
+    except Exception:
+        pass
+    return name.replace("_", " ").capitalize() + (f" → {status}" if status else ""), state
+
+
 for msg in st.session_state.messages:
     role = msg.get("role", "assistant")
     avatar = PT_AVATAR_URI if role == "assistant" else None
-
-    # "What the agent did" expander
-    tools = msg.get("tools", [])
-    if tools:
-        with st.expander("What the agent did", expanded=False):
-            for t in tools:
-                t_name = html_lib.escape(str(t.get("name")))
-                t_args = t.get("args", {})
-                t_summary = html_lib.escape(str(t.get("summary", "")))
-
-                args_fmt = html_lib.escape(", ".join(
-                    f"{k}='{v}'" if isinstance(v, str) else f"{k}={v}"
-                    for k, v in t_args.items()
-                ))
-                st.markdown(
-                    f'<div class="tool-call-box">'
-                    f'<div class="tool-call-fn">{t_name}({args_fmt})</div>'
-                    f'<div class="tool-call-res">{t_summary}</div>'
-                    f'</div>',
-                    unsafe_allow_html=True,
-                )
 
     with st.chat_message(role, avatar=avatar):
         # Message body
@@ -1473,6 +1510,27 @@ for msg in st.session_state.messages:
         # Booking confirmed card
         if msg.get("booking_success"):
             render_booking_confirmed(msg)
+
+    # "What I checked": friendly line per tool, real tool call underneath (shown BELOW the reply)
+    tools = msg.get("tools", [])
+    if tools:
+        with st.expander(f"What I checked ({len(tools)})", expanded=False):
+            for t in tools:
+                line, state = describe_tool_for_display(t)
+                mark, color = {"ok": ("✓", "#2E7D5B"), "fail": ("✕", "#B4443A")}.get(state, ("•", "#8C7B65"))
+                t_args = t.get("args", {}) or {}
+                args_fmt = html_lib.escape(", ".join(
+                    f"{k}='{v}'" if isinstance(v, str) else f"{k}={v}"
+                    for k, v in t_args.items()
+                ))
+                st.markdown(
+                    '<div class="tool-call-box">'
+                    '<div style="font-family:Inter,sans-serif;font-size:0.86rem;font-weight:600;color:#0F2A4A;">'
+                    f'<span style="color:{color};margin-right:6px;">{mark}</span>{html_lib.escape(line)}</div>'
+                    f'<div class="tool-call-res">{html_lib.escape(str(t.get("name")))}({args_fmt})</div>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
 
 
 # ==============================================================================
@@ -1516,6 +1574,7 @@ if st.session_state.pending_action is not None:
                         "prior_recorded": act.get("prior_recorded", []),
                     },
                 )
+                persist_chat()
                 st.rerun()
 
         with btn_col2:
@@ -1535,6 +1594,7 @@ if st.session_state.pending_action is not None:
                         "prior_recorded": act.get("prior_recorded", []),
                     },
                 )
+                persist_chat()
                 st.rerun()
 
 
@@ -1552,6 +1612,10 @@ active_prompt = landing_prompt or bottom_input
 if active_prompt:
     # Step 1: user ka message foran save karo aur screen redraw karo (message turant dikhe)
     st.session_state.messages.append({"role": "user", "content": active_prompt})
+    if not st.session_state.chat_id:
+        st.session_state.chat_id = new_chat_id()
+        st.session_state.chat_started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    persist_chat()
     st.session_state.queued_prompt = active_prompt
     st.rerun()
 
@@ -1565,4 +1629,5 @@ if queued:
     _status_slot = thinking
     run_agent_turn(user_prompt=queued)
     thinking.empty()
+    persist_chat()
     st.rerun()
