@@ -7,6 +7,9 @@ Default (HTTP customer door):
     lists tools, runs a read-only Clifton rent search, tests that staff/forbidden
     tools return "Unknown tool", and verifies a wrong token is refused.
 
+    Optional: look up one customer's upcoming bookings too:
+    uv run python desk_client.py --name TestUser
+
 Staff mode (stdio staff door):
     uv run python desk_client.py --staff
     Launches desk_server.py --role staff --admin-key <DESK_ADMIN_KEY> over stdio
@@ -67,7 +70,7 @@ async def _call_and_print(session: ClientSession, name: str, arguments: dict[str
         return str(exc)
 
 
-async def run_http_demo(url: str) -> int:
+async def run_http_demo(url: str, name: str | None = None) -> int:
     token = os.getenv("DESK_SERVER_TOKEN") or ""
     if not token:
         print(
@@ -96,6 +99,15 @@ async def run_http_demo(url: str) -> int:
                     "desk_search_properties",
                     {"area": "Clifton", "listing": "rent"},
                 )
+
+                # 2b. Optional: look up one customer's upcoming bookings (read-only)
+                if name:
+                    print(f"\n2b. Bookings for '{name}': desk_find_my_bookings")
+                    await _call_and_print(
+                        session,
+                        "desk_find_my_bookings",
+                        {"customer_name": name},
+                    )
 
                 # 3. Probe staff-only tool over HTTP -> must return Unknown tool
                 print("\n3. Probe staff tool over HTTP: desk_set_property_status")
@@ -186,6 +198,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=DEFAULT_HTTP_URL,
         help=f"HTTP MCP endpoint URL (default: {DEFAULT_HTTP_URL}).",
     )
+    parser.add_argument(
+        "--name",
+        default=None,
+        help="Customer name: also look up this customer's upcoming bookings.",
+    )
     return parser.parse_args(argv)
 
 
@@ -195,7 +212,7 @@ def main(argv: list[str] | None = None) -> None:
     if args.staff:
         code = asyncio.run(run_staff_demo())
     else:
-        code = asyncio.run(run_http_demo(args.url))
+        code = asyncio.run(run_http_demo(args.url, args.name))
     sys.exit(code)
 
 
