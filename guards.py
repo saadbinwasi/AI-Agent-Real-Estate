@@ -38,7 +38,7 @@ GUARDS: Dict[str, bool] = {
 MAX_INPUT_CHARS = 1000
 RATE_LIMIT_MAX_MESSAGES = 5
 RATE_LIMIT_WINDOW_SECONDS = 60.0
-DAILY_AI_CAP = 100
+DAILY_AI_CAP = 50
 
 MAX_LINKED_NAMES_PER_USER = 3
 LOCKOUT_FAIL_THRESHOLD = 3
@@ -133,6 +133,7 @@ _CNIC_RE = re.compile(r"(?<!\d)\d{5}\s*-\s*\d{7}\s*-\s*\d(?!\d)")
 _DIGIT_RUN_RE = re.compile(
     r"(?<![A-Za-z0-9])(?:\+\s*)?(?:\(\s*)?\d+(?:[ \t\-.()+]{1,3}\d+)*\)?(?![A-Za-z0-9])"
 )
+_PAK_PHONE_DIGITS_RE = re.compile(r"^(?:03\d{9}|920?3\d{9}|00923\d{9}|0[2-9]\d{8,9})$")
 _DATE_PREFIX_RE = re.compile(r"^\d{4}-\d{2}-\d{2}(?:\s|$)|^\d{2}[/-]\d{2}[/-]\d{4}(?:\s|$)")
 
 _CODE_FENCE_RE = re.compile(r"```[\s\S]*?```|```[\s\S]*$")
@@ -432,6 +433,28 @@ def _allowed_phone_digits() -> set[str]:
     return {re.sub(r"\D", "", _digits_to_ascii(p)) for p in ALLOWED_PHONES if p}
 
 
+def _is_pakistani_phone_digits(digits: str, token: str) -> bool:
+    """Return True only if digits look like a Pakistani mobile, +92/0092/92, or landline."""
+    if _PAK_PHONE_DIGITS_RE.match(digits):
+        # Avoid false-matching a bare 10-11 digit number starting with 0 unless it's a valid landline/mobile
+        return True
+    return False
+
+
+def _is_card_run(digits: str, token: str, preceding_text: str) -> bool:
+    """Return True for 13-19 digit payment-card-like runs while ignoring price/ID lists."""
+    if not (13 <= len(digits) <= 19):
+        return False
+    if digits[0] not in "23456":
+        return False
+    if re.search(r"(?:PKR|Rs\.?)\s*$", preceding_text, re.IGNORECASE):
+        return False
+    groups = re.findall(r"\d+", token)
+    if len(groups) >= 2 and all(len(g) >= 5 and g.endswith("000") for g in groups):
+        return False
+    return True
+
+
 def redact(text: Any) -> str:
     """Hide Pakistani phone numbers, CNICs, card numbers, and emails."""
     try:
@@ -457,16 +480,25 @@ def redact(text: Any) -> str:
             if _DATE_PREFIX_RE.match(token):
                 return token
             digits = re.sub(r"\D", "", token)
-            if len(digits) < 10:
-                return token
             if digits in allowed_phones:
                 return token
-            if 13 <= len(digits) <= 19:
-                stripped = token.lstrip()
-                if stripped.startswith("+92") or digits.startswith("0092") or digits.startswith("923"):
-                    return "[phone hidden]"
+            if _is_pakistani_phone_digits(digits, token):
+                return "[phone hidden]"
+            preceding = working[max(0, match.start() - 12):match.start()]
+            if _is_card_run(digits, token, preceding):
                 return "[card hidden]"
-            return "[phone hidden]"
+
+            # If a leading ID/number got glued by spaces onto a phone number (e.g. '109 0300 1234567'),
+            # check digit-group suffixes for a Pakistani phone number without touching the prefix.
+            for sep_match in re.finditer(r"[ \t\-.()+]{1,3}(?=(?:\+\s*)?(?:\(\s*)?\d)", token):
+                suffix = token[sep_match.end():]
+                suf_digits = re.sub(r"\D", "", suffix)
+                if suf_digits in allowed_phones:
+                    continue
+                if _is_pakistani_phone_digits(suf_digits, suffix):
+                    return token[:sep_match.end()] + "[phone hidden]"
+
+            return token
 
         working = _DIGIT_RUN_RE.sub(_replace_digit_run, working)
         return working

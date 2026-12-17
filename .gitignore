@@ -6,3 +6,5 @@ admin_seen.json
 admin_seen.json
 chat_logs/
 .DS_Store
+guard_log.csv
+linked_customers.json

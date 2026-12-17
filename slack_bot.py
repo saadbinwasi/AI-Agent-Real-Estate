@@ -29,6 +29,7 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 from brain import build_system_instruction, call_gemini_with_retry, clean_reply
+import guards
 
 DESK_SERVER_URL = "http://127.0.0.1:8765/mcp"
 GEMINI_MODEL = "gemini-3.1-flash-lite"
@@ -36,6 +37,14 @@ MAX_MESSAGE_CHARS = 1000
 MAX_TOOL_TURNS = 5
 MAX_HISTORY_MESSAGES = 20
 SERVICE_BUSY_REPLY = "Service is busy, please try again soon"
+ALLOWED_CUSTOMER_TOOLS = {
+    "desk_search_properties",
+    "desk_find_free_slots",
+    "desk_book_viewing",
+    "desk_find_my_bookings",
+    "desk_cancel_viewing",
+    "desk_reschedule_viewing",
+}
 
 _JSON_TYPE_TO_GEMINI = {
     "string": "STRING",
@@ -257,17 +266,22 @@ class SlackDeskBot:
             self._seen_events.append(key)
             return True
 
-    def handle_user_message(self, conv_key: str, user_text: str) -> str:
+    def handle_user_message(
+        self,
+        conv_key: str,
+        user_text: str,
+        user_id: Optional[str] = None,
+    ) -> str:
         """Run the 5-turn Gemini + MCP tool loop for one Slack message."""
-        if len(user_text) > MAX_MESSAGE_CHARS:
-            return (
-                f"Your message is over {MAX_MESSAGE_CHARS} characters. "
-                "Please shorten it and tell me the area, rent or sale preference, "
-                "or booking details you need help with."
-            )
-
         if not user_text.strip():
             return "Assalam-o-Alaikum! How can I help you find or book a property viewing in Karachi today?"
+
+        ok_input, blocked_reply, guard_name = guards.check_input(user_id, user_text)
+        if not ok_input:
+            guards.log_event("slack", user_id, guard_name, "blocked", user_text)
+            return blocked_reply
+
+        redacted_text = guards.redact(user_text)
 
         lock = self._get_lock(conv_key)
         with lock:
@@ -276,7 +290,7 @@ class SlackDeskBot:
             working_contents.append(
                 types.Content(
                     role="user",
-                    parts=[types.Part.from_text(text=user_text)],
+                    parts=[types.Part.from_text(text=redacted_text)],
                 )
             )
 
@@ -308,21 +322,47 @@ class SlackDeskBot:
                     for fc in function_calls:
                         fn_name = str(fc.name)
                         fn_args = dict(fc.args or {})
-                        try:
-                            tool_result = asyncio.run(
-                                _call_mcp_tool_async(
-                                    self.desk_url,
-                                    self.desk_token,
+                        if fn_name not in ALLOWED_CUSTOMER_TOOLS:
+                            guards.log_event("slack", user_id, "tool_allowlist", "blocked", fn_name)
+                            tool_result = {
+                                "status": "error",
+                                "message": f"Tool '{fn_name}' is not allowed.",
+                            }
+                        else:
+                            ok_id, id_reply = guards.check_identity(user_id, fn_name, fn_args)
+                            if not ok_id:
+                                guards.log_event("slack", user_id, "identity_check", "blocked", fn_name)
+                                tool_result = {"status": "error", "message": id_reply}
+                            else:
+                                try:
+                                    tool_result = asyncio.run(
+                                        _call_mcp_tool_async(
+                                            self.desk_url,
+                                            self.desk_token,
+                                            fn_name,
+                                            fn_args,
+                                        )
+                                    )
+                                except DeskServerUnavailableError:
+                                    print(
+                                        f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
+                                        file=sys.stderr,
+                                    )
+                                    return SERVICE_BUSY_REPLY
+
+                                locked, _ = guards.note_tool_result(
+                                    user_id,
                                     fn_name,
-                                    fn_args,
+                                    tool_result.get("message", "") if isinstance(tool_result, dict) else "",
                                 )
-                            )
-                        except DeskServerUnavailableError:
-                            print(
-                                f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
-                                file=sys.stderr,
-                            )
-                            return SERVICE_BUSY_REPLY
+                                if locked:
+                                    guards.log_event("slack", user_id, "lockout", "blocked", fn_name)
+                                if (
+                                    fn_name == "desk_book_viewing"
+                                    and isinstance(tool_result, dict)
+                                    and tool_result.get("status") == "success"
+                                ):
+                                    guards.note_booking(user_id, str(fn_args.get("customer_name", "")))
 
                         tool_parts.append(
                             types.Part.from_function_response(
@@ -342,9 +382,13 @@ class SlackDeskBot:
                 if response.candidates and response.candidates[0].content:
                     working_contents.append(response.candidates[0].content)
 
-                cleaned = clean_reply(_extract_gemini_text(response)).strip()
-                if not cleaned:
+                pre_filter = clean_reply(_extract_gemini_text(response)).strip()
+                if not pre_filter:
                     cleaned = "I could not generate a response right now. Please try asking again."
+                else:
+                    cleaned = guards.filter_output(pre_filter)
+                    if cleaned != pre_filter:
+                        guards.log_event("slack", user_id, "filter_output", "scrubbed", cleaned)
                 final_reply = cleaned
                 break
 
@@ -407,15 +451,16 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
 
         thread_ts = str(event.get("thread_ts") or ts)
         conv_key = f"thread:{channel}:{thread_ts}"
+        slack_user_id = str(event.get("user") or "") or None
         user_text = _strip_bot_mention(str(event.get("text", "")), bot_user_id)
 
         try:
-            reply = desk_bot.handle_user_message(conv_key, user_text)
+            reply = desk_bot.handle_user_message(conv_key, user_text, user_id=slack_user_id)
         except Exception as exc:
             print(f"[Error] Unexpected failure handling mention: {type(exc).__name__}", file=sys.stderr)
             reply = SERVICE_BUSY_REPLY
 
-        say(text=clean_reply(reply), thread_ts=thread_ts)
+        say(text=guards.filter_output(clean_reply(reply)), thread_ts=thread_ts)
 
     @app.event("message")
     def handle_direct_message(event: Dict[str, Any], say: Any) -> None:
@@ -432,15 +477,16 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
         user_id = str(event.get("user") or channel)
         thread_ts = str(event.get("thread_ts") or ts)
         conv_key = f"dm:{user_id}"
+        slack_user_id = str(event.get("user") or "") or None
         user_text = _strip_bot_mention(str(event.get("text", "")), bot_user_id)
 
         try:
-            reply = desk_bot.handle_user_message(conv_key, user_text)
+            reply = desk_bot.handle_user_message(conv_key, user_text, user_id=slack_user_id)
         except Exception as exc:
             print(f"[Error] Unexpected failure handling DM: {type(exc).__name__}", file=sys.stderr)
             reply = SERVICE_BUSY_REPLY
 
-        say(text=clean_reply(reply), thread_ts=thread_ts)
+        say(text=guards.filter_output(clean_reply(reply)), thread_ts=thread_ts)
 
     return app
 

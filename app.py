@@ -21,6 +21,7 @@ import html as html_lib
 import os
 import re
 import time
+import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -43,6 +44,7 @@ from agent import (
     load_slots,
 )
 from chat_log import new_chat_id, save_chat
+import guards
 from brain import (
     agent_tools,
     build_system_instruction,
@@ -944,6 +946,9 @@ if "gemini_contents" not in st.session_state:
 if "pending_action" not in st.session_state:
     st.session_state.pending_action = None
 
+if "guard_user_id" not in st.session_state:
+    st.session_state.guard_user_id = str(uuid.uuid4())
+
 # Every chat gets its own id (CH-XXXXXX) so the admin console can show one person's chat on its own
 if "chat_id" not in st.session_state:
     st.session_state.chat_id = None
@@ -1111,6 +1116,20 @@ def run_agent_turn(
     - Rule 4: Ask before acting (pauses on mutating tools).
     - Rule 5: Fails kindly (handles API errors with friendly text).
     """
+    uid = st.session_state.guard_user_id
+
+    # Guard input before touching Gemini
+    if user_prompt:
+        ok_in, blocked_reply, guard_name = guards.check_input(uid, user_prompt)
+        if not ok_in:
+            guards.log_event("streamlit", uid, guard_name, "blocked", user_prompt)
+            st.session_state.messages.append({
+                "role": "assistant",
+                "content": blocked_reply,
+                "tools": [],
+            })
+            return
+
     if not gemini_client:
         st.session_state.messages.append({
             "role": "assistant",
@@ -1124,12 +1143,13 @@ def run_agent_turn(
     model_name = "gemini-3.1-flash-lite"
     turn_tools_recorded = []
 
-    # New prompt from user
+    # New redacted prompt from user
     if user_prompt:
+        redacted_prompt = guards.redact(user_prompt)
         st.session_state.gemini_contents.append(
             types.Content(
                 role="user",
-                parts=[types.Part.from_text(text=user_prompt)],
+                parts=[types.Part.from_text(text=redacted_prompt)],
             )
         )
 
@@ -1140,6 +1160,13 @@ def run_agent_turn(
         tool_res = override_tool_result["result"]
         other_parts = override_tool_result.get("other_parts", [])
         prior_recorded = override_tool_result.get("prior_recorded", [])
+
+        if isinstance(tool_res, dict) and tool_res.get("status") != "cancelled":
+            locked, _ = guards.note_tool_result(uid, tool_name, tool_res.get("message", ""))
+            if locked:
+                guards.log_event("streamlit", uid, "lockout", "blocked", tool_name)
+            if tool_name == "book_viewing" and tool_res.get("status") == "success":
+                guards.note_booking(uid, str(tool_args.get("customer_name", "")))
 
         turn_tools_recorded.extend(prior_recorded)
         turn_tools_recorded.append({
@@ -1219,8 +1246,16 @@ def run_agent_turn(
                         continue
                     fn_name = fc.name
                     fn_args = dict(fc.args or {})
-                    tool_fn = tool_map.get(fn_name)
-                    res = tool_fn(**fn_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+                    ok_id, id_reply = guards.check_identity(uid, fn_name, fn_args)
+                    if not ok_id:
+                        guards.log_event("streamlit", uid, "identity_check", "blocked", fn_name)
+                        res = {"status": "error", "message": id_reply}
+                    else:
+                        tool_fn = tool_map.get(fn_name)
+                        res = tool_fn(**fn_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+                        locked, _ = guards.note_tool_result(uid, fn_name, res.get("message", "") if isinstance(res, dict) else "")
+                        if locked:
+                            guards.log_event("streamlit", uid, "lockout", "blocked", fn_name)
                     turn_tools_recorded.append({
                         "name": fn_name,
                         "args": fn_args,
@@ -1256,10 +1291,21 @@ def run_agent_turn(
             for fc in function_calls:
                 fn_name = fc.name
                 fn_args = dict(fc.args or {})
-                tool_fn = tool_map.get(fn_name)
+                ok_id, id_reply = guards.check_identity(uid, fn_name, fn_args)
+                if not ok_id:
+                    guards.log_event("streamlit", uid, "identity_check", "blocked", fn_name)
+                    res = {"status": "error", "message": id_reply}
+                else:
+                    tool_fn = tool_map.get(fn_name)
 
-                with st.spinner("Checking availability..."):
-                    res = tool_fn(**fn_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+                    with st.spinner("Checking availability..."):
+                        res = tool_fn(**fn_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+
+                    locked, _ = guards.note_tool_result(uid, fn_name, res.get("message", "") if isinstance(res, dict) else "")
+                    if locked:
+                        guards.log_event("streamlit", uid, "lockout", "blocked", fn_name)
+                    if fn_name == "book_viewing" and isinstance(res, dict) and res.get("status") == "success":
+                        guards.note_booking(uid, str(fn_args.get("customer_name", "")))
 
                 summary = format_tool_result(fn_name, res)
                 turn_tools_recorded.append({
@@ -1297,7 +1343,10 @@ def run_agent_turn(
                     if getattr(part, "text", None):
                         raw_text += part.text
 
-            clean_text = clean_reply(raw_text)
+            pre_filter = clean_reply(raw_text)
+            clean_text = guards.filter_output(pre_filter)
+            if clean_text != pre_filter:
+                guards.log_event("streamlit", uid, "filter_output", "scrubbed", clean_text)
 
             # Check if booking succeeded to trigger st.success
             success_badge = None
@@ -1559,9 +1608,15 @@ if st.session_state.pending_action is not None:
         btn_col1, btn_col2, _ = st.columns([1.5, 1.5, 3])
         with btn_col1:
             if st.button("Approve", type="primary", use_container_width=True):
-                tool_fn = tool_map.get(t_name)
-                with st.spinner("Checking availability..."):
-                    result = tool_fn(**t_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+                uid = st.session_state.guard_user_id
+                ok_id, id_reply = guards.check_identity(uid, t_name, t_args)
+                if not ok_id:
+                    guards.log_event("streamlit", uid, "identity_check", "blocked", t_name)
+                    result = {"status": "error", "message": id_reply}
+                else:
+                    tool_fn = tool_map.get(t_name)
+                    with st.spinner("Checking availability..."):
+                        result = tool_fn(**t_args) if tool_fn else {"status": "error", "message": "Tool not found"}
 
                 st.session_state.pending_action = None
                 run_agent_turn(

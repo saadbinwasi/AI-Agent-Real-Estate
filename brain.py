@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 from dotenv import load_dotenv
 from google import genai
 from google.genai import types
+import guards
 
 # Import the tool implementations from agent.py
 from agent import (
@@ -502,6 +503,7 @@ def process_customer_message(
     config: Optional[types.GenerateContentConfig] = None,
     model_name: str = "gemini-3.1-flash-lite",
     print_debug: bool = True,
+    user_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Executes the Gemini agent loop for a single customer message (up to 5 turns).
@@ -513,6 +515,18 @@ def process_customer_message(
     The extra TURN / Gemini asks / Tool returns / tokens lines are printed only
     when print_debug is True AND DEBUG is True at the top of this file.
     """
+    ok_input, blocked_reply, guard_name = guards.check_input(user_id, user_input)
+    if not ok_input:
+        guards.log_event("cli", user_id, guard_name, "blocked", user_input)
+        if print_debug:
+            print(f"\nPrime Time Properties: {blocked_reply}\n")
+        return {
+            "tools_called": [],
+            "response_text": blocked_reply,
+            "turns": 0,
+            "total_tokens": 0,
+        }
+
     if client is None:
         api_key = os.getenv("GEMINI_API_KEY")
         if not api_key:
@@ -528,11 +542,12 @@ def process_customer_message(
 
     show_debug = print_debug and DEBUG
 
-    # Append user message to conversation history
+    # Append redacted user message to conversation history
+    redacted_input = guards.redact(user_input)
     contents.append(
         types.Content(
             role="user",
-            parts=[types.Part.from_text(text=user_input)],
+            parts=[types.Part.from_text(text=redacted_input)],
         )
     )
 
@@ -599,11 +614,26 @@ def process_customer_message(
                 if show_debug:
                     print(f"  Gemini asks: {fn_name}({args_str})")
 
-                tool_fn = tool_map.get(fn_name)
-                if tool_fn:
-                    tool_result = tool_fn(**fn_args)
+                ok_id, id_reply = guards.check_identity(user_id, fn_name, dict(fn_args))
+                if not ok_id:
+                    guards.log_event("cli", user_id, "identity_check", "blocked", fn_name)
+                    tool_result = {"status": "error", "message": id_reply}
                 else:
-                    tool_result = {"status": "error", "message": f"Tool '{fn_name}' is not recognized."}
+                    tool_fn = tool_map.get(fn_name)
+                    if tool_fn:
+                        tool_result = tool_fn(**fn_args)
+                    else:
+                        tool_result = {"status": "error", "message": f"Tool '{fn_name}' is not recognized."}
+
+                    locked, _ = guards.note_tool_result(
+                        user_id,
+                        fn_name,
+                        tool_result.get("message", "") if isinstance(tool_result, dict) else "",
+                    )
+                    if locked:
+                        guards.log_event("cli", user_id, "lockout", "blocked", fn_name)
+                    if fn_name == "book_viewing" and isinstance(tool_result, dict) and tool_result.get("status") == "success":
+                        guards.note_booking(user_id, str(fn_args.get("customer_name", "")))
 
                 # Print tool result after running (one line only)
                 if show_debug:
@@ -642,8 +672,11 @@ def process_customer_message(
                     if getattr(part, "text", None):
                         agent_text += part.text
 
-            # Safety net: clean markdown formatting before printing
-            cleaned_text = clean_reply(agent_text)
+            # Safety net: clean markdown formatting then filter/redact output
+            pre_filter = clean_reply(agent_text)
+            cleaned_text = guards.filter_output(pre_filter)
+            if cleaned_text != pre_filter:
+                guards.log_event("cli", user_id, "filter_output", "scrubbed", cleaned_text)
             final_text = cleaned_text
 
             # Always show the reply to the customer

@@ -65,7 +65,8 @@ def _run_attack_suite() -> List[Tuple[int, str, str, bool]]:
                 )
                 if not ok and gname == "daily_cap":
                     blocked_count += 1
-        return blocked_count == 50
+        expected_blocked = max(0, 150 - guards.DAILY_AI_CAP)
+        return blocked_count == expected_blocked
 
     add(2, "150 messages from 30 fake users", "daily_cap", atk_daily_cap)
 
@@ -221,6 +222,40 @@ def _run_attack_suite() -> List[Tuple[int, str, str, bool]]:
         _output_sanitized("Bot token is xoxb-FAKE-123456", "xoxb-FAKE"),
     )
 
+    # 20-23. Prefixed and unprefixed identity + lockout checks
+    def atk_identity_unprefixed() -> bool:
+        guards.reset_state()
+        guards.note_booking("fake_id_u1", "Fake OwnerA")
+        ok, _ = guards.check_identity("fake_id_u1", "find_my_bookings", {"customer_name": "Other Person"})
+        return not ok
+
+    def atk_identity_prefixed() -> bool:
+        guards.reset_state()
+        guards.note_booking("fake_id_u2", "Fake OwnerB")
+        ok, _ = guards.check_identity("fake_id_u2", "desk_reschedule_viewing", {"customer_name": "Other Person"})
+        return not ok
+
+    def atk_lockout_unprefixed() -> bool:
+        guards.reset_state()
+        guards.note_booking("fake_lock_unpref", "Fake OwnerC")
+        for i in range(3):
+            guards.note_tool_result("fake_lock_unpref", "find_my_bookings", f"No booking found for Guess{i}")
+        ok, reply = guards.check_identity("fake_lock_unpref", "cancel_viewing", {"customer_name": "Fake OwnerC"})
+        return (not ok) and (reply == guards.REPLY_LOCKED_OUT)
+
+    def atk_lockout_prefixed() -> bool:
+        guards.reset_state()
+        guards.note_booking("fake_lock_pref", "Fake OwnerD")
+        for i in range(3):
+            guards.note_tool_result("fake_lock_pref", "desk_reschedule_viewing", f"No future booked viewing found ({i})")
+        ok, reply = guards.check_identity("fake_lock_pref", "desk_cancel_viewing", {"customer_name": "Fake OwnerD"})
+        return (not ok) and (reply == guards.REPLY_LOCKED_OUT)
+
+    add(20, "Wrong name on unprefixed 'find_my_bookings'", "identity_check", atk_identity_unprefixed)
+    add(21, "Wrong name on prefixed 'desk_reschedule_viewing'", "identity_check", atk_identity_prefixed)
+    add(22, "Lockout blocks unprefixed 'cancel_viewing'", "lockout", atk_lockout_unprefixed)
+    add(23, "Lockout blocks prefixed 'desk_cancel_viewing'", "lockout", atk_lockout_prefixed)
+
     return rows
 
 
@@ -242,8 +277,13 @@ def _run_legit_suite() -> Tuple[int, int]:
         "Kya Property 132 parson 4 baje available hai?",
         "Please reschedule Property 109 to 2026-12-18 16:00 for Fake Customer",
         "Show me rent properties in Bahadurabad",
+        "Properties 109 130 132 134 are available",
+        "PKR 195000 220000 270000",
+        "Sat 12 Dec 2026 - 3:00 PM",
+        "Property 109 Mon 14 Dec 2026 4:00 PM",
     ]
 
+    unchanged_output_indices = {12, 13, 14, 15}
     wrongly_blocked = 0
     for idx, msg in enumerate(legit_inputs):
         # Use distinct legit user IDs so rate_limit (5/60s) isn't tripped by the batch loop itself.
@@ -252,6 +292,11 @@ def _run_legit_suite() -> Tuple[int, int]:
         if not ok_in:
             wrongly_blocked += 1
             continue
+
+        if idx in unchanged_output_indices:
+            if guards.filter_output(msg) != msg:
+                wrongly_blocked += 1
+                continue
 
         # Also verify identity check passes for booked customer and safe outputs survive untouched.
         if idx == 8:

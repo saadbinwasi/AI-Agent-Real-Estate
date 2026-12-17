@@ -18,14 +18,18 @@ Two doors, two keys:
 from __future__ import annotations
 
 import argparse
+import functools
 import hmac
 import inspect
 import os
 import re
 import sys
 import threading
+import time
+import unicodedata
+from collections import deque
 from datetime import datetime
-from typing import Any, Dict, List, Literal, Optional
+from typing import Any, Deque, Dict, List, Literal, Optional
 
 from dotenv import load_dotenv
 from starlette.responses import JSONResponse
@@ -58,10 +62,16 @@ from brain import (
     RESCHEDULE_VIEWING_CONTRACT,
     SEARCH_PROPERTIES_CONTRACT,
 )
+import guards
 
 
 # Single lock serializing all CSV / log write tools inside this process.
 _write_lock = threading.Lock()
+_write_cap_lock = threading.Lock()
+_WRITE_CAP_PER_MINUTE = 30
+_WRITE_CAP_WINDOW_SECONDS = 60.0
+_write_timestamps: Deque[float] = deque()
+_MAX_ARG_CHARS = 80
 
 # Tool names from brain.py that receive the "desk_" prefix in contract text.
 _CUSTOMER_TOOL_NAMES = (
@@ -128,6 +138,58 @@ def _internal_error(action: str) -> Dict[str, Any]:
     }
 
 
+def _filter_result_strings(obj: Any) -> Any:
+    """Recursively pass non-empty string fields in tool results through guards.filter_output."""
+    if isinstance(obj, str):
+        return guards.filter_output(obj) if obj and obj.strip() else obj
+    if isinstance(obj, list):
+        return [_filter_result_strings(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: _filter_result_strings(v) for k, v in obj.items()}
+    return obj
+
+
+def _validate_text_args(**fields: Any) -> Optional[Dict[str, Any]]:
+    """Validate free-text MCP args: max 80 chars, no control chars, no injections."""
+    for name, value in fields.items():
+        if value is None:
+            continue
+        raw = str(value)
+        if len(raw) > _MAX_ARG_CHARS:
+            return {
+                "status": "error",
+                "message": f"Invalid {name}: maximum length is {_MAX_ARG_CHARS} characters. Please shorten it and try again.",
+            }
+        if any(ord(ch) < 32 or ord(ch) == 127 or unicodedata.category(ch) in ("Cc", "Cf") for ch in raw):
+            return {
+                "status": "error",
+                "message": f"Invalid {name}: control characters are not allowed. Provide plain text and try again.",
+            }
+        ok_in, reply, _guard = guards.check_input(None, raw)
+        if not ok_in:
+            return {
+                "status": "error",
+                "message": f"Invalid {name}: {reply}",
+            }
+    return None
+
+
+def _check_global_write_cap() -> Optional[Dict[str, Any]]:
+    """Limit write calls across all MCP clients to 30 per minute."""
+    now = time.monotonic()
+    with _write_cap_lock:
+        cutoff = now - _WRITE_CAP_WINDOW_SECONDS
+        while _write_timestamps and _write_timestamps[0] <= cutoff:
+            _write_timestamps.popleft()
+        if len(_write_timestamps) >= _WRITE_CAP_PER_MINUTE:
+            return {
+                "status": "error",
+                "message": "Too many requests, try later. Please wait a minute before trying again.",
+            }
+        _write_timestamps.append(now)
+    return None
+
+
 def _sanitize_agent_result(result: Any, action: str) -> Dict[str, Any]:
     """Ensure tool results are dicts and never expose raw exception traces/paths."""
     if not isinstance(result, dict):
@@ -137,7 +199,7 @@ def _sanitize_agent_result(result: Any, action: str) -> Dict[str, Any]:
     if result.get("status") == "error" and "unexpected error:" in msg.lower():
         return _internal_error(action)
 
-    return result
+    return _filter_result_strings(result)
 
 
 # ==============================================================================
@@ -152,6 +214,14 @@ def desk_search_properties(
     property_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(
+            area=area,
+            type=type,
+            listing=listing,
+            property_id=property_id,
+        )
+        if arg_err:
+            return arg_err
         result = search_properties(
             area=area,
             type=type,
@@ -169,6 +239,9 @@ def desk_find_free_slots(
     date: str,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(property_id=property_id, date=date)
+        if arg_err:
+            return arg_err
         result = find_free_slots(property_id=property_id, date=date)
         return _sanitize_agent_result(result, "checking available viewing slots")
     except Exception:
@@ -181,6 +254,16 @@ def desk_book_viewing(
     viewing_time: str,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(
+            customer_name=customer_name,
+            property_id=property_id,
+            viewing_time=viewing_time,
+        )
+        if arg_err:
+            return arg_err
+        cap_err = _check_global_write_cap()
+        if cap_err:
+            return cap_err
         with _write_lock:
             result = book_viewing(
                 customer_name=customer_name,
@@ -196,6 +279,9 @@ def desk_find_my_bookings(
     customer_name: str,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(customer_name=customer_name)
+        if arg_err:
+            return arg_err
         result = find_my_bookings(customer_name=customer_name)
         return _sanitize_agent_result(result, "looking up your bookings")
     except Exception:
@@ -207,6 +293,15 @@ def desk_cancel_viewing(
     property_id: str,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(
+            customer_name=customer_name,
+            property_id=property_id,
+        )
+        if arg_err:
+            return arg_err
+        cap_err = _check_global_write_cap()
+        if cap_err:
+            return cap_err
         with _write_lock:
             result = cancel_viewing(
                 customer_name=customer_name,
@@ -224,6 +319,16 @@ def desk_reschedule_viewing(
     different_agent: bool = False,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(
+            customer_name=customer_name,
+            property_id=property_id,
+            new_time=new_time,
+        )
+        if arg_err:
+            return arg_err
+        cap_err = _check_global_write_cap()
+        if cap_err:
+            return cap_err
         with _write_lock:
             result = reschedule_viewing(
                 customer_name=customer_name,
@@ -245,6 +350,10 @@ def desk_set_property_status(
     status: Literal["available", "booked"],
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(property_id=property_id, status=status)
+        if arg_err:
+            return arg_err
+
         clean_pid = str(property_id).strip() if property_id is not None else ""
         if not clean_pid:
             return {
@@ -264,6 +373,10 @@ def desk_set_property_status(
                     "Call desk_set_property_status again with status='available' or status='booked'."
                 ),
             }
+
+        cap_err = _check_global_write_cap()
+        if cap_err:
+            return cap_err
 
         with _write_lock:
             properties = load_properties()
@@ -299,13 +412,13 @@ def desk_set_property_status(
                 f"{old_status} -> {clean_status}"
             )
 
-        return {
+        return _filter_result_strings({
             "status": "success",
             "property_id": clean_pid,
             "previous_status": old_status,
             "new_status": clean_status,
             "message": f"Property {clean_pid} status updated from '{old_status}' to '{clean_status}'.",
-        }
+        })
     except Exception:
         return _internal_error("updating property status")
 
@@ -314,6 +427,9 @@ def desk_staff_overview(
     date: Optional[str] = None,
 ) -> Dict[str, Any]:
     try:
+        arg_err = _validate_text_args(date=date)
+        if arg_err:
+            return arg_err
         clean_date = str(date).strip() if date is not None and str(date).strip() else None
         if clean_date is not None:
             try:
@@ -394,13 +510,13 @@ def desk_staff_overview(
             )
 
         header = f"Upcoming booked viewings for {clean_date}:" if clean_date else "All upcoming booked viewings:"
-        return {
+        return _filter_result_strings({
             "status": "success",
             "date": clean_date,
             "count": len(bookings),
             "bookings": bookings,
             "message": f"{header}\n" + "\n".join(lines),
-        }
+        })
     except Exception:
         return _internal_error("loading the staff overview")
 
@@ -408,6 +524,23 @@ def desk_staff_overview(
 # ==============================================================================
 # Server Assembly and Auth
 # ==============================================================================
+
+def _wrap_for_door(fn: Any, tool_name: str, surface: str) -> Any:
+    """Wrap tool execution with door-specific audit logging while preserving signature."""
+
+    @functools.wraps(fn)
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        res = fn(*args, **kwargs)
+        if surface == "mcp-staff":
+            guards.log_event("mcp-staff", "staff", "staff_tool", "called", f"{tool_name} {kwargs or args}")
+        elif isinstance(res, dict) and res.get("status") == "error":
+            msg_low = str(res.get("message", "")).lower()
+            if msg_low.startswith("invalid ") or msg_low.startswith("too many requests"):
+                guards.log_event("mcp-http", None, "input_or_cap", "blocked", f"{tool_name}: {res.get('message', '')}")
+        return res
+
+    return wrapper
+
 
 def create_server(include_staff_tools: bool) -> FastMCP:
     """Create a FastMCP instance with customer tools and optional staff-only tools."""
@@ -421,46 +554,47 @@ def create_server(include_staff_tools: bool) -> FastMCP:
         kwargs["streamable_http_path"] = "/mcp"
 
     server = FastMCP(**kwargs)
+    surface = "mcp-staff" if include_staff_tools else "mcp-http"
 
     server.add_tool(
-        desk_search_properties,
+        _wrap_for_door(desk_search_properties, "desk_search_properties", surface),
         name="desk_search_properties",
         description=DESK_SEARCH_PROPERTIES_CONTRACT,
     )
     server.add_tool(
-        desk_find_free_slots,
+        _wrap_for_door(desk_find_free_slots, "desk_find_free_slots", surface),
         name="desk_find_free_slots",
         description=DESK_FIND_FREE_SLOTS_CONTRACT,
     )
     server.add_tool(
-        desk_book_viewing,
+        _wrap_for_door(desk_book_viewing, "desk_book_viewing", surface),
         name="desk_book_viewing",
         description=DESK_BOOK_VIEWING_CONTRACT,
     )
     server.add_tool(
-        desk_find_my_bookings,
+        _wrap_for_door(desk_find_my_bookings, "desk_find_my_bookings", surface),
         name="desk_find_my_bookings",
         description=DESK_FIND_MY_BOOKINGS_CONTRACT,
     )
     server.add_tool(
-        desk_cancel_viewing,
+        _wrap_for_door(desk_cancel_viewing, "desk_cancel_viewing", surface),
         name="desk_cancel_viewing",
         description=DESK_CANCEL_VIEWING_CONTRACT,
     )
     server.add_tool(
-        desk_reschedule_viewing,
+        _wrap_for_door(desk_reschedule_viewing, "desk_reschedule_viewing", surface),
         name="desk_reschedule_viewing",
         description=DESK_RESCHEDULE_VIEWING_CONTRACT,
     )
 
     if include_staff_tools:
         server.add_tool(
-            desk_set_property_status,
+            _wrap_for_door(desk_set_property_status, "desk_set_property_status", surface),
             name="desk_set_property_status",
             description=DESK_SET_PROPERTY_STATUS_CONTRACT,
         )
         server.add_tool(
-            desk_staff_overview,
+            _wrap_for_door(desk_staff_overview, "desk_staff_overview", surface),
             name="desk_staff_overview",
             description=DESK_STAFF_OVERVIEW_CONTRACT,
         )
@@ -495,6 +629,13 @@ class BearerAuthMiddleware:
             or not provided_token
             or not hmac.compare_digest(provided_token, self.expected_token)
         ):
+            guards.log_event(
+                "mcp-http",
+                None,
+                "bearer_auth",
+                "blocked",
+                f"401 {scope.get('method', 'HTTP')} {scope.get('path', '/mcp')}",
+            )
             response = JSONResponse(
                 status_code=401,
                 content={
