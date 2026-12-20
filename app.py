@@ -51,6 +51,7 @@ from brain import (
     call_gemini_with_retry,
     clean_reply,
     format_tool_result,
+    is_connection_error,
     tool_map,
 )
 
@@ -1206,18 +1207,25 @@ def run_agent_turn(
                     config=config,
                 )
         except Exception as exc:
-            # Rule 5: Fail kindly
+            # Rule 5: Fail kindly (print raw error to terminal only, never to customer)
+            print(f"[Error] Gemini request failed: {type(exc).__name__}: {exc}")
             err_str = str(exc)
-            if "429" in err_str or "503" in err_str or "RESOURCE_EXHAUSTED" in err_str:
+            status_code = getattr(exc, "code", None)
+            if status_code in (429, 503) or any(
+                ind in err_str for ind in ("429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE")
+            ):
                 msg = "Our assistant service is experiencing high demand. Please try again in a moment."
+            elif is_connection_error(exc):
+                msg = "The connection to the assistant was interrupted. Please press Try again."
             else:
-                msg = f"Unable to reach the assistant right now: {err_str}. Please try again shortly."
+                msg = "The assistant could not answer right now. Please try again."
 
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": msg,
                 "tools": turn_tools_recorded,
                 "error": True,
+                "retry": True,
             })
             return
 
@@ -1532,6 +1540,17 @@ def describe_tool_for_display(t: Dict[str, Any]) -> Tuple[str, str]:
             head = "Looked up bookings" + (f" for {args['customer_name']}" if args.get("customer_name") else "")
             tail = _short(res.get("message")) if status == "error" else f"{res.get('count', 0)} upcoming"
             return f"{head} → {tail}", state
+        if name == "search_faq":
+            q = _short(args.get("query", ""), limit=50)
+            if status == "success" and res.get("results"):
+                headings = [
+                    str(r.get("heading", "")).strip()
+                    for r in (res.get("results") or [])[:2]
+                    if r.get("heading")
+                ]
+                joined = "; ".join(headings) if headings else "matched"
+                return f"Searched FAQ: {q} → {joined} (faqs.md)", "ok"
+            return f"Searched FAQ: {q} → no matching answer", "info"
         if status == "cancelled":
             return f"{name.replace('_', ' ').capitalize()} → Declined by staff", "info"
     except Exception:
@@ -1539,7 +1558,7 @@ def describe_tool_for_display(t: Dict[str, Any]) -> Tuple[str, str]:
     return name.replace("_", " ").capitalize() + (f" → {status}" if status else ""), state
 
 
-for msg in st.session_state.messages:
+for idx, msg in enumerate(st.session_state.messages):
     role = msg.get("role", "assistant")
     avatar = PT_AVATAR_URI if role == "assistant" else None
 
@@ -1552,6 +1571,16 @@ for msg in st.session_state.messages:
                 f'<strong>Notice:</strong> {html_lib.escape(str(msg["content"]))}</div>',
                 unsafe_allow_html=True,
             )
+            if (
+                idx == len(st.session_state.messages) - 1
+                and role == "assistant"
+                and msg.get("retry")
+            ):
+                if st.button("Try again", key=f"retry_{idx}"):
+                    st.session_state.messages.pop()
+                    run_agent_turn(user_prompt=None)
+                    persist_chat()
+                    st.rerun()
         else:
             formatted_content = format_links_markdown(msg.get("content", ""))
             st.markdown(formatted_content)

@@ -376,7 +376,7 @@ BOOKING_TIME_RULES = """BOOKING TIME RULES:
 """
 
 FAQ_RULES = """FAQ RULES:
-For general questions about visits (what to bring, how long, office time), fees and commission, rent (deposit, agreement), documents for buying, or the buying process (bargaining), call search_faq first with the key words of the question. Answer only from what it returns, in the customer's language, in plain text, and end with: Source: faqs.md - <heading>. If the pieces do not answer the question, call search_faq once more with different words that mean the same thing. Search at most 2 times per question. If nothing fits, say you do not have that information and that our agent can tell them at the viewing. Never guess fees, percentages or documents. Never use search_faq for property search or booking.
+For general questions about visits (what to bring, how long, office time), fees and commission, rent (deposit, agreement), documents for buying, or the buying process (bargaining), call search_faq first with the key words of the question. Answer only from what it returns, in the customer's language, in plain text. Do not mention file names, headings or the word Source in your answer; just answer the question naturally. If the pieces do not answer the question, call search_faq once more with different words that mean the same thing. Search at most 2 times per question. If nothing fits, say you do not have that information and that our agent can tell them at the viewing. Never guess fees, percentages or documents. Never use search_faq for property search or booking.
 """
 
 
@@ -488,6 +488,44 @@ def format_tool_result(tool_name: str, result: Dict[str, Any]) -> str:
 # Error Handling: Retry Logic for 429 and 503
 # ==============================================================================
 
+_CONNECTION_INDICATORS = (
+    "connection reset",
+    "errno 54",
+    "connection aborted",
+    "server disconnected",
+    "timed out",
+)
+
+_HTTPX_CONNECTION_TYPES: List[type] = []
+for _mod_name in ("httpx", "httpx2"):
+    try:
+        _mod = __import__(_mod_name)
+        for _cls_name in ("ReadError", "ConnectError", "RemoteProtocolError", "TimeoutException"):
+            _cls = getattr(_mod, _cls_name, None)
+            if isinstance(_cls, type):
+                _HTTPX_CONNECTION_TYPES.append(_cls)
+    except Exception:
+        pass
+_CONNECTION_TYPES = (ConnectionResetError, ConnectionError, TimeoutError, *_HTTPX_CONNECTION_TYPES)
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """Return True if exc (or its cause/context) represents a transient connection failure."""
+    seen = set()
+    cur: Optional[BaseException] = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, _CONNECTION_TYPES):
+            return True
+        if isinstance(cur, OSError) and getattr(cur, "errno", None) in (54, 104):
+            return True
+        low = str(cur).lower()
+        if any(ind in low for ind in _CONNECTION_INDICATORS):
+            return True
+        cur = getattr(cur, "__cause__", None) or getattr(cur, "__context__", None)
+    return False
+
+
 def call_gemini_with_retry(
     client: genai.Client,
     model: str,
@@ -498,10 +536,15 @@ def call_gemini_with_retry(
 ) -> Any:
     """
     Sends request to Gemini API with exponential backoff retry.
-    Catches 429 (rate limit exceeded) and 503 (service unavailable / busy) errors.
+    Catches 429 (rate limit exceeded), 503 (service unavailable / busy),
+    and transient connection errors (up to 3 retries: 1s, 2s, 4s).
     """
     delay = initial_delay
-    for attempt in range(1, max_retries + 1):
+    busy_attempt = 0
+    conn_retries = 0
+    max_conn_retries = 3
+
+    while True:
         try:
             return client.models.generate_content(
                 model=model,
@@ -519,15 +562,26 @@ def call_gemini_with_retry(
             elif any(indicator in err_text for indicator in ["429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE"]):
                 is_busy = True
 
-            if is_busy and attempt < max_retries:
-                # If 429 rate limit, wait 60 seconds as required
-                sleep_time = 60.0 if (status_code == 429 or "429" in err_text or "RESOURCE_EXHAUSTED" in err_text) else delay
-                print(f"\n[Gemini server busy. Retrying in {sleep_time:.1f}s... (Attempt {attempt}/{max_retries})]")
-                time.sleep(sleep_time)
-                delay *= 2
-            else:
-                # If retries exhausted or other error, raise exception
+            if is_busy:
+                busy_attempt += 1
+                if busy_attempt < max_retries:
+                    # If 429 rate limit, wait 60 seconds as required
+                    sleep_time = 60.0 if (status_code == 429 or "429" in err_text or "RESOURCE_EXHAUSTED" in err_text) else delay
+                    print(f"\n[Gemini server busy. Retrying in {sleep_time:.1f}s... (Attempt {busy_attempt}/{max_retries})]")
+                    time.sleep(sleep_time)
+                    delay *= 2
+                    continue
                 raise exc
+
+            if is_connection_error(exc) and conn_retries < max_conn_retries:
+                sleep_time = float(2 ** conn_retries)
+                conn_retries += 1
+                print(f"\n[Connection interrupted. Retrying in {sleep_time:.0f}s... (Attempt {conn_retries}/{max_conn_retries})]")
+                time.sleep(sleep_time)
+                continue
+
+            # If retries exhausted or other error, raise exception
+            raise exc
 
 
 # ==============================================================================
