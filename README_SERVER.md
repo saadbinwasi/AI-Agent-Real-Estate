@@ -2,9 +2,10 @@
 
 ## What It Is
 
-**Desk Server** is the MCP (Model Context Protocol) server for **Prime Time Properties**. It wraps the existing viewing desk functions in `agent.py` and the tool contracts in `brain.py` behind one consistent server so customer apps, MCP Inspector, and staff tools all share the exact same business rules and CSV files (`properties.csv`, `agents.csv`, `agent_slots.csv`, `viewings.csv`, `viewings_log.csv`, `staff_alerts.log`).
+**Desk Server** is the MCP (Model Context Protocol) server for **Prime Time Properties**. It wraps the existing viewing desk functions in `agent.py`, the FAQ hybrid search in `rag_hybrid.py` (`property_docs/faqs.md`), and the tool contracts in `brain.py` behind one consistent server so customer apps, MCP Inspector, and staff tools all share the exact same business rules and CSV files (`properties.csv`, `agents.csv`, `agent_slots.csv`, `viewings.csv`, `viewings_log.csv`, `staff_alerts.log`).
 
-- Every tool uses a `desk_` prefix (`desk_search_properties`, `desk_book_viewing`, etc.).
+- Every tool uses a `desk_` prefix (`desk_search_properties`, `desk_book_viewing`, `desk_search_faq`, etc.).
+- Both the Slack bot (`slack_bot.py`, via `desk_search_faq`) and the Streamlit app (`app.py`, via `search_faq`) answer customer FAQ questions from `property_docs/faqs.md`.
 - Write operations inside the server process share a single `threading.Lock`.
 - Customer tools never expose agent schedules, other customers' names, or `staff_alerts.log` (the assigned agent's name is returned only after a confirmed booking or reschedule).
 - Price changes, property deletion, payments, price negotiation, and customer messaging tools do not exist on this server.
@@ -15,14 +16,26 @@
 
 | Door | Audience | Transport | Command | Required `.env` Key | Tools Exposed |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Customer Door** | Customer apps / bots | Streamable HTTP (`http://127.0.0.1:8765/mcp`) | `uv run python desk_server.py --http` | `DESK_SERVER_TOKEN` (32+ chars, sent as `Authorization: Bearer <token>`) | 6 customer tools only |
-| **Staff Door** | Staff / local admin MCP client | `stdio` | `uv run python desk_server.py --role staff --admin-key <key>` | `DESK_ADMIN_KEY` (matched with `hmac.compare_digest`) | All 8 tools (6 customer + 2 staff) |
+| **Customer Door** | Customer apps / bots | Streamable HTTP (`http://127.0.0.1:8765/mcp`) | `uv run python desk_server.py --http` | `DESK_SERVER_TOKEN` (32+ chars, sent as `Authorization: Bearer <token>`) | 7 customer tools only |
+| **Staff Door** | Staff / local admin MCP client | `stdio` | `uv run python desk_server.py --role staff --admin-key <key>` | `DESK_ADMIN_KEY` (matched with `hmac.compare_digest`) | All 9 tools (7 customer + 2 staff) |
 
 Calling a staff tool (such as `desk_set_property_status`) or any non-existent tool (such as `issue_refund`) on the HTTP Customer Door returns `Unknown tool: ...`.
 
 ---
 
 ## Tools Reference (Example Calls & Answers)
+
+| Tool | Door | Mode | Purpose |
+| :--- | :--- | :--- | :--- |
+| `desk_search_properties` | Both | Read-only | Search available Karachi listings (and similar options if a queried ID is booked) |
+| `desk_find_free_slots` | Both | Read-only | Check combined free 1-hour viewing slots for a property's area on a date |
+| `desk_book_viewing` | Both | Write | Book a viewing slot and log a staff alert |
+| `desk_find_my_bookings` | Both | Read-only | Look up a customer's own upcoming bookings by name |
+| `desk_cancel_viewing` | Both | Write | Cancel a future booked viewing and free the slot |
+| `desk_reschedule_viewing` | Both | Write | Move an existing future viewing to a new time |
+| `desk_search_faq` | Both | Read-only | Search `property_docs/faqs.md` (arguments validated; FAQ text fenced & output-filtered) |
+| `desk_set_property_status` | Staff only | Write | Set property status to `'available'` or `'booked'` |
+| `desk_staff_overview` | Staff only | Read-only | List upcoming booked viewings with customer, property, and agent |
 
 ### Customer Tools (Both Doors)
 
@@ -186,11 +199,36 @@ Move an existing future viewing to a new `YYYY-MM-DD HH:MM` slot (same agent by 
   }
   ```
 
+#### 7. `desk_search_faq`
+Read-only hybrid search over `property_docs/faqs.md` for general questions (visits, fees/commission, rent deposit/agreement, buying documents, bargaining). The `query` argument is validated (max 80 chars, no control characters or injection patterns), returned FAQ pieces are fenced against prompt-injection lines (`fence_untrusted`), and string fields pass through `guards.filter_output`.
+
+- **Example call:**
+  ```json
+  {
+    "query": "commission kitna hai"
+  }
+  ```
+- **Example answer:**
+  ```json
+  {
+    "status": "success",
+    "count": 3,
+    "search_mode": "hybrid",
+    "results": [
+      {
+        "source": "faqs.md",
+        "heading": "Aap ka commission kitna hai?",
+        "text": "Khareedari ya farokht par commission 1% hai. Rent par commission aadhe mahine ke kiraye ke barabar hai. Commission sirf deal mukammal hone par liya jata hai."
+      }
+    ]
+  }
+  ```
+
 ---
 
 ### Staff-Only Tools (`--role staff` stdio only)
 
-#### 7. `desk_set_property_status`
+#### 8. `desk_set_property_status`
 Update a property's status in `properties.csv` to `"available"` or `"booked"` and log the change to `staff_alerts.log`.
 
 - **Example call:**
@@ -211,7 +249,7 @@ Update a property's status in `properties.csv` to `"available"` or `"booked"` an
   }
   ```
 
-#### 8. `desk_staff_overview`
+#### 9. `desk_staff_overview`
 Read-only list of upcoming booked viewings (optionally filtered by `date` in `YYYY-MM-DD`) including customer name, property, and assigned agent.
 
 - **Example call:**
@@ -295,7 +333,7 @@ With the HTTP server running in one terminal (`uv run python desk_server.py --ht
 ```bash
 uv run python desk_client.py
 ```
-To test the stdio staff door (`list_tools()` showing all 8 tools):
+To test the stdio staff door (`list_tools()` showing all 9 tools):
 ```bash
 uv run python desk_client.py --staff
 ```
@@ -348,7 +386,7 @@ For a **Customer HTTP MCP client**:
 ## Honest Limits
 
 1. **Names cannot be verified:** Anyone who knows a customer's name and property ID can look up (`desk_find_my_bookings`), reschedule (`desk_reschedule_viewing`), or cancel (`desk_cancel_viewing`) that viewing.
-2. **"Staff only" means whoever holds `DESK_ADMIN_KEY`:** There is no per-user staff login or role directory—possession of the admin key grants access to all 8 tools.
+2. **"Staff only" means whoever holds `DESK_ADMIN_KEY`:** There is no per-user staff login or role directory—possession of the admin key grants access to all 9 tools.
 3. **Bookings are not approved by staff first:** Confirmed bookings are written directly to `agent_slots.csv` and `viewings.csv` and only logged afterward to `staff_alerts.log`.
 4. **Concurrent writes from Streamlit/admin are possible:** The `threading.Lock` only serializes write tools inside the single `desk_server.py` process; `app.py` (Streamlit) and `admin.py` can still read/write the same CSV files at the same time.
 5. **CSV is not a database:** There are no ACID transactions, row-level locks, or multi-process concurrency guarantees.

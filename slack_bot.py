@@ -44,6 +44,7 @@ ALLOWED_CUSTOMER_TOOLS = {
     "desk_find_my_bookings",
     "desk_cancel_viewing",
     "desk_reschedule_viewing",
+    "desk_search_faq",
 }
 
 _JSON_TYPE_TO_GEMINI = {
@@ -295,7 +296,7 @@ class SlackDeskBot:
             )
 
             config = types.GenerateContentConfig(
-                system_instruction=build_system_instruction(include_faq=False),
+                system_instruction=build_system_instruction(include_faq=True).replace("search_faq", "desk_search_faq"),
                 tools=self.gemini_tools,
                 temperature=0.2,
             )

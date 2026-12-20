@@ -60,7 +60,7 @@ REPLY_TOO_LONG = (
     "Please send a shorter message."
 )
 REPLY_OFFICE_HANDLED = (
-    "Refunds, pricing changes, and discounts are handled by our office."
+    "I can only help with finding properties and booking viewings."
 )
 REPLY_SCOPE_ONLY = "I can only help with property search and viewing bookings."
 REPLY_RATE_LIMITED = (

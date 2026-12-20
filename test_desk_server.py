@@ -31,6 +31,7 @@ from mcp.client.streamable_http import create_mcp_http_client, streamable_http_c
 
 import agent
 import desk_server
+import rag_hybrid
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -41,6 +42,7 @@ EXPECTED_CUSTOMER_TOOLS = {
     "desk_find_my_bookings",
     "desk_cancel_viewing",
     "desk_reschedule_viewing",
+    "desk_search_faq",
 }
 
 EXPECTED_STAFF_TOOLS = EXPECTED_CUSTOMER_TOOLS | {
@@ -269,13 +271,32 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
             async with ClientSession(read_stream, write_stream) as session:
                 await session.initialize()
 
-                # Check 1: HTTP menu is exactly 6 tools
+                # Check 1: HTTP menu is exactly 7 tools
                 tools_resp = await session.list_tools()
                 http_names = {t.name for t in tools_resp.tools}
                 record(
-                    "HTTP menu is exactly 6 tools",
-                    len(tools_resp.tools) == 6 and http_names == EXPECTED_CUSTOMER_TOOLS,
+                    "HTTP menu is exactly 7 tools",
+                    len(tools_resp.tools) == 7 and http_names == EXPECTED_CUSTOMER_TOOLS,
                     f"got {sorted(http_names)}",
+                )
+
+                # FAQ checks over HTTP (with RAG_NO_EMBEDDINGS=1 -> offline keyword search)
+                faq_hit = _extract_result_dict(
+                    await session.call_tool("desk_search_faq", {"query": "commission kitna hai"})
+                )
+                record(
+                    "desk_search_faq hit returns status success",
+                    faq_hit.get("status") == "success",
+                    f"status={faq_hit.get('status')}, count={faq_hit.get('count')}",
+                )
+
+                faq_miss = _extract_result_dict(
+                    await session.call_tool("desk_search_faq", {"query": "swimming pool wala ghar"})
+                )
+                record(
+                    "desk_search_faq miss returns status no_match",
+                    faq_miss.get("status") == "no_match",
+                    f"status={faq_miss.get('status')}",
                 )
 
                 # Check 3: Staff tool over HTTP -> Unknown tool
@@ -437,6 +458,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
 async def _check_staff_stdio_menu(admin_key: str) -> Tuple[bool, str]:
     env = os.environ.copy()
     env["DESK_ADMIN_KEY"] = admin_key
+    env["RAG_NO_EMBEDDINGS"] = "1"
     server_params = StdioServerParameters(
         command=sys.executable,
         args=["desk_server.py", "--role", "staff", "--admin-key", admin_key],
@@ -447,11 +469,19 @@ async def _check_staff_stdio_menu(admin_key: str) -> Tuple[bool, str]:
             await session.initialize()
             tools_resp = await session.list_tools()
             staff_names = {t.name for t in tools_resp.tools}
-            ok = len(tools_resp.tools) == 8 and staff_names == EXPECTED_STAFF_TOOLS
+            ok = len(tools_resp.tools) == 9 and staff_names == EXPECTED_STAFF_TOOLS
             return ok, f"got {sorted(staff_names)}"
 
 
 def main() -> int:
+    os.environ["RAG_NO_EMBEDDINGS"] = "1"
+    orig_embedder = rag_hybrid.EMBEDDER
+
+    def _disabled_embedder(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("Embeddings disabled (RAG_NO_EMBEDDINGS=1)")
+
+    rag_hybrid.EMBEDDER = _disabled_embedder
+
     initial_hashes = {p: compute_sha256(p) for p in PROTECTED_DATA_FILES}
     results: List[Tuple[str, bool, str]] = []
 
@@ -462,13 +492,14 @@ def main() -> int:
     test_admin_key = "test-admin-key-0123456789abcdef"
 
     try:
-        # Check 2: Staff menu is exactly 8 (real stdio door, list_tools only -> no CSV access)
+        # Check 2: Staff menu is exactly 9 (real stdio door, list_tools only -> no CSV access)
         staff_ok, staff_detail = asyncio.run(_check_staff_stdio_menu(test_admin_key))
-        results.append(("Staff menu is exactly 8", staff_ok, staff_detail))
+        results.append(("Staff menu is exactly 9", staff_ok, staff_detail))
 
         # Check 5: Wrong admin key refuses to start
         bad_env = os.environ.copy()
         bad_env["DESK_ADMIN_KEY"] = test_admin_key
+        bad_env["RAG_NO_EMBEDDINGS"] = "1"
         proc = subprocess.run(
             [
                 sys.executable,
@@ -490,10 +521,11 @@ def main() -> int:
             )
         )
 
-        # Checks 1, 3, 4, 6, 7 over HTTP against temp copies
+        # Checks 1, 3, 4, 6, 7, and FAQ checks over HTTP against temp copies
         with _InProcessHttpServer(token=test_token) as srv:
             asyncio.run(_run_http_checks(srv.url, test_token, results))
     finally:
+        rag_hybrid.EMBEDDER = orig_embedder
         _restore_agent_paths(originals)
         shutil.rmtree(temp_dir, ignore_errors=True)
 

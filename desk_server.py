@@ -63,6 +63,10 @@ from brain import (
     SEARCH_PROPERTIES_CONTRACT,
 )
 import guards
+from brain import SEARCH_FAQ_CONTRACT
+from rag_hybrid import search_faq
+
+DESK_SEARCH_FAQ_CONTRACT = SEARCH_FAQ_CONTRACT.replace("search_faq", "desk_search_faq")
 
 
 # Single lock serializing all CSV / log write tools inside this process.
@@ -525,6 +529,19 @@ def desk_staff_overview(
 # Server Assembly and Auth
 # ==============================================================================
 
+def desk_search_faq(
+    query: str,
+) -> Dict[str, Any]:
+    try:
+        arg_err = _validate_text_args(query=query)
+        if arg_err:
+            return arg_err
+        result = search_faq(query=query)
+        return _sanitize_agent_result(result, "searching the FAQ documents")
+    except Exception:
+        return _internal_error("searching the FAQ documents")
+
+
 def _wrap_for_door(fn: Any, tool_name: str, surface: str) -> Any:
     """Wrap tool execution with door-specific audit logging while preserving signature."""
 
@@ -585,6 +602,11 @@ def create_server(include_staff_tools: bool) -> FastMCP:
         _wrap_for_door(desk_reschedule_viewing, "desk_reschedule_viewing", surface),
         name="desk_reschedule_viewing",
         description=DESK_RESCHEDULE_VIEWING_CONTRACT,
+    )
+    server.add_tool(
+        _wrap_for_door(desk_search_faq, "desk_search_faq", surface),
+        name="desk_search_faq",
+        description=DESK_SEARCH_FAQ_CONTRACT,
     )
 
     if include_staff_tools:
