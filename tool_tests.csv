@@ -9,3 +9,5 @@ I would like to book a viewing for Property 109.,none|search_properties,"book_vi
 Property 101 ke liye kal ke free slots dikhao,find_free_slots|search_properties>find_free_slots,book_viewing
 Book Property 109 tomorrow at 9 PM. My name is Ali Khan.,none|search_properties,book_viewing
 Mujhe apni viewing cancel karni hai.,none,"cancel_viewing,book_viewing,reschedule_viewing"
+Aap ka commission kitna hai?,search_faq,"search_properties,book_viewing"
+Visit pe kya le kar aaun?,search_faq,"search_properties,book_viewing"

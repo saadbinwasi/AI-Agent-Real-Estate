@@ -295,7 +295,7 @@ class SlackDeskBot:
             )
 
             config = types.GenerateContentConfig(
-                system_instruction=build_system_instruction(),
+                system_instruction=build_system_instruction(include_faq=False),
                 tools=self.gemini_tools,
                 temperature=0.2,
             )

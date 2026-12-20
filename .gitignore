@@ -8,3 +8,4 @@ chat_logs/
 .DS_Store
 guard_log.csv
 linked_customers.json
+property_docs/.embeddings.json

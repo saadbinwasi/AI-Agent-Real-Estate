@@ -29,6 +29,7 @@ from agent import (
     reschedule_viewing,
     search_properties,
 )
+from rag_hybrid import search_faq
 
 # Load environment variables from .env file
 load_dotenv()
@@ -265,6 +266,34 @@ find_my_bookings_declaration = types.FunctionDeclaration(
     ),
 )
 
+SEARCH_FAQ_CONTRACT = """\
+WHAT: Searches the agency FAQ document (faqs.md) using hybrid keyword and
+  meaning search and returns the matching FAQ pieces.
+USE WHEN: The customer asks general questions about visits (what to bring,
+  how long, office time), fees and commission, rent (deposit, agreement),
+  documents for buying, or the buying process (bargaining).
+DO NOT USE: Do not use to search properties (use search_properties), check
+  viewing slots (use find_free_slots), or book, check, cancel, or reschedule
+  viewings.
+INPUT: query (required string, key words of the customer's question).
+RETURNS: Dictionary with status ('success', 'no_match', or 'error'),
+  results list (each with source, heading, and text), or a message."""
+
+search_faq_declaration = types.FunctionDeclaration(
+    name="search_faq",
+    description=SEARCH_FAQ_CONTRACT,
+    parameters=types.Schema(
+        type="OBJECT",
+        properties={
+            "query": types.Schema(
+                type="STRING",
+                description="Key words of the customer's question.",
+            ),
+        },
+        required=["query"],
+    ),
+)
+
 # Map function names to their Python implementations
 tool_map = {
     "search_properties": search_properties,
@@ -273,6 +302,7 @@ tool_map = {
     "cancel_viewing": cancel_viewing,
     "reschedule_viewing": reschedule_viewing,
     "find_my_bookings": find_my_bookings,
+    "search_faq": search_faq,
 }
 
 # Combine function declarations into a Google GenAI Tool
@@ -285,6 +315,7 @@ agent_tools = [
             cancel_viewing_declaration,
             reschedule_viewing_declaration,
             find_my_bookings_declaration,
+            search_faq_declaration,
         ]
     )
 ]
@@ -344,6 +375,10 @@ BOOKING_TIME_RULES = """BOOKING TIME RULES:
 - After a successful booking, repeat the full day, date and time (with AM or PM) to the customer.
 """
 
+FAQ_RULES = """FAQ RULES:
+For general questions about visits (what to bring, how long, office time), fees and commission, rent (deposit, agreement), documents for buying, or the buying process (bargaining), call search_faq first with the key words of the question. Answer only from what it returns, in the customer's language, in plain text, and end with: Source: faqs.md - <heading>. If the pieces do not answer the question, call search_faq once more with different words that mean the same thing. Search at most 2 times per question. If nothing fits, say you do not have that information and that our agent can tell them at the viewing. Never guess fees, percentages or documents. Never use search_faq for property search or booking.
+"""
+
 
 def build_calendar(now: Optional[datetime] = None) -> str:
     """Today plus the next 14 days, one per line, built by Python (never by Gemini)."""
@@ -362,9 +397,12 @@ def build_calendar(now: Optional[datetime] = None) -> str:
     return "\n".join(lines)
 
 
-def build_system_instruction(now: Optional[datetime] = None) -> str:
-    """Base rules + Python-made calendar + booking time rules."""
-    return f"{BASE_INSTRUCTION}\nCALENDAR (made by Python):\n{build_calendar(now)}\n\n{BOOKING_TIME_RULES}"
+def build_system_instruction(now: Optional[datetime] = None, include_faq: bool = True) -> str:
+    """Base rules + Python-made calendar + booking time rules (+ optional FAQ rules)."""
+    text = f"{BASE_INSTRUCTION}\nCALENDAR (made by Python):\n{build_calendar(now)}\n\n{BOOKING_TIME_RULES}"
+    if include_faq:
+        text = f"{text}\n{FAQ_RULES}"
+    return text
 
 
 # Built at import so test_tools.py can use it; run_chat() rebuilds it fresh when a chat starts.
