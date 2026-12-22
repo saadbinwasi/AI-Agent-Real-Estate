@@ -10,12 +10,13 @@ This file does not import streamlit, so both apps can use it.
 
 import json
 import os
+import re
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
-from agent import PLACEHOLDER_NAMES
+from agent import PLACEHOLDER_NAMES, load_properties
 
 BASE_DIR = Path(__file__).resolve().parent
 CHAT_DIR = BASE_DIR / "chat_logs"
@@ -44,6 +45,72 @@ def _clean_tools(tools: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     return out
 
 
+def _load_property_area_map() -> Dict[str, str]:
+    """Map property_id -> area from properties.csv; returns {} on error."""
+    try:
+        return {
+            str(p["property_id"]).strip(): str(p["area"]).strip()
+            for p in load_properties()
+            if str(p.get("property_id", "")).strip() and str(p.get("area", "")).strip()
+        }
+    except Exception:
+        return {}
+
+
+def _append_unique_area(seen_lower: set[str], out: List[str], area: str) -> None:
+    clean = str(area or "").strip()
+    if clean and clean.lower() not in seen_lower:
+        seen_lower.add(clean.lower())
+        out.append(clean)
+
+
+def chat_areas(
+    chat: Dict[str, Any],
+    prop_area_by_id: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """
+    Compute the deduplicated list of areas for a saved chat from:
+    1) saved 'areas' key (if present),
+    2) searched 'area' arguments inside message tool calls, and
+    3) every property_id mentioned in properties/actions/tool args/messages (via properties.csv).
+    """
+    if prop_area_by_id is None:
+        prop_area_by_id = _load_property_area_map()
+
+    out: List[str] = []
+    seen_lower: set[str] = set()
+
+    for a in chat.get("areas") or []:
+        _append_unique_area(seen_lower, out, a)
+
+    pids: List[str] = [str(p).strip() for p in (chat.get("properties") or []) if str(p).strip()]
+    for act in chat.get("actions") or []:
+        pid = str(act.get("property_id", "")).strip()
+        if pid:
+            pids.append(pid)
+
+    for m in chat.get("messages") or []:
+        for t in m.get("tools") or []:
+            args = t.get("args") or {}
+            searched_area = str(args.get("area", "")).strip()
+            if searched_area:
+                _append_unique_area(seen_lower, out, searched_area)
+            pid = str(args.get("property_id", "")).strip()
+            if pid:
+                pids.append(pid)
+        content = str(m.get("content", ""))
+        for match in re.findall(r"\bproperty\s*#?\s*(\d+)\b", content, re.IGNORECASE):
+            if match in prop_area_by_id:
+                pids.append(match)
+
+    for pid in pids:
+        area = prop_area_by_id.get(pid, "")
+        if area:
+            _append_unique_area(seen_lower, out, area)
+
+    return out
+
+
 def save_chat(chat_id: str, started_at: str, messages: List[Dict[str, Any]]) -> None:
     """Write the current state of one chat. Never raises, so the customer app can't break because of it."""
     try:
@@ -63,6 +130,8 @@ def save_chat(chat_id: str, started_at: str, messages: List[Dict[str, Any]]) -> 
         saved_msgs: List[Dict[str, Any]] = []
         customer_name = ""
         properties: List[str] = []
+        searched_areas: List[str] = []
+        seen_areas_lower: set[str] = set()
         actions: List[Dict[str, str]] = []
         had_error = False
 
@@ -84,6 +153,9 @@ def save_chat(chat_id: str, started_at: str, messages: List[Dict[str, Any]]) -> 
                 pid = args.get("property_id", "").strip()
                 if pid and pid not in properties:
                     properties.append(pid)
+                searched_area = args.get("area", "").strip()
+                if searched_area:
+                    _append_unique_area(seen_areas_lower, searched_areas, searched_area)
                 if t["name"] in ACTION_TOOLS:
                     actions.append({
                         "kind": ACTION_TOOLS[t["name"]],
@@ -102,6 +174,8 @@ def save_chat(chat_id: str, started_at: str, messages: List[Dict[str, Any]]) -> 
             "had_error": had_error,
             "messages": saved_msgs,
         }
+        computed_areas = chat_areas({**data, "areas": searched_areas})
+        data["areas"] = computed_areas
         tmp = path.with_suffix(".tmp")
         tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)  # atomic: admin never reads a half-written file

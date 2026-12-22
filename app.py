@@ -1058,10 +1058,13 @@ def render_booking_confirmed(msg: Dict[str, Any]) -> None:
         res = booked.get("result", {}) or {}
         prop = res.get("property_details") or {}
 
-        rows = [
+        rows = []
+        if res.get("booking_id"):
+            rows.append(("Booking ID", res.get("booking_id")))
+        rows.extend([
             ("Name", args.get("customer_name", "")),
             ("Property", f"Property {args.get('property_id', '')}"),
-        ]
+        ])
         if prop:
             detail = (
                 f"{prop.get('area', '')} - {prop.get('bedrooms', '')} Bed "
@@ -1094,15 +1097,16 @@ def describe_pending_action(name: str, args: Dict[str, Any]) -> str:
     """Generates clear, concise text for human-in-the-loop review (Rule 4)."""
     cust = args.get("customer_name", "Customer")
     pid = args.get("property_id", "")
+    bid = args.get("booking_id", "")
     if name == "book_viewing":
         vtime = format_viewing_readable(args.get("viewing_time", ""))
         return f"Book viewing for **{cust}** on Property **{pid}** at **{vtime}**."
     elif name == "cancel_viewing":
-        return f"Cancel scheduled viewing for **{cust}** on Property **{pid}**."
+        return f"Cancel scheduled viewing **{bid}** for **{cust}**."
     elif name == "reschedule_viewing":
         ntime = format_viewing_readable(args.get("new_time", ""))
         diff = " (requesting a different agent)" if args.get("different_agent") else ""
-        return f"Reschedule viewing for **{cust}** on Property **{pid}** to **{ntime}**{diff}."
+        return f"Reschedule viewing **{bid}** for **{cust}** to **{ntime}**{diff}."
     return f"Execute {name} with arguments: {args}"
 
 
@@ -1526,12 +1530,12 @@ def describe_tool_for_display(t: Dict[str, Any]) -> Tuple[str, str]:
             tail = "Confirmed" if status == "success" else _short(res.get("message"))
             return f"{head} → {tail}", state
         if name == "cancel_viewing":
-            head = f"Cancelling viewing: Property {args.get('property_id', '')}"
+            head = f"Cancelling viewing: Booking {args.get('booking_id', '')}"
             tail = "Cancelled" if status == "success" else _short(res.get("message"))
             return f"{head} → {tail}", state
         if name == "reschedule_viewing":
             head = (
-                f"Rescheduling viewing: Property {args.get('property_id', '')} → "
+                f"Rescheduling viewing: Booking {args.get('booking_id', '')} → "
                 f"{format_viewing_readable(args.get('new_time', ''))}"
             )
             tail = "Rescheduled" if status == "success" else _short(res.get("message"))

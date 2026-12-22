@@ -77,8 +77,8 @@ INPUT: customer_name (required string), property_id (required string),
   last viewing starts at 6 PM).
 RETURNS: Dictionary with status ('success' or 'error') and a message. If the
   slot is taken or outside the agent's hours, the error message contains
-  that day's free slots as numbered lines. On success the message includes the
-  agent's name."""
+  that day's free slots as numbered lines. On success the result includes
+  booking_id (e.g. 'PT-7K2M9Q') and the agent's name."""
 
 FIND_FREE_SLOTS_CONTRACT = """\
 WHAT: Reads agents.csv and agent_slots.csv and returns the free one-hour
@@ -95,23 +95,24 @@ CANCEL_VIEWING_CONTRACT = """\
 WHAT: Cancels a customer's booked viewing, frees the slot in agent_slots.csv
   and marks the row cancelled in viewings.csv.
 USE WHEN: The customer wants to cancel a viewing they already booked and has
-  given their name and the property.
+  given their full name and booking ID.
 DO NOT USE: Do not use to change a viewing's time (use reschedule_viewing)
   or to make a new booking.
-INPUT: customer_name (required string), property_id (required string).
+INPUT: customer_name (required string), booking_id (required string, e.g.
+  'PT-7K2M9Q').
 RETURNS: Dictionary with status ('success' or 'error') and a message."""
 
 RESCHEDULE_VIEWING_CONTRACT = """\
 WHAT: Moves a customer's existing viewing to a new time, with the same agent
   or, if asked, a different agent who covers the same area.
-USE WHEN: The customer already has a booked viewing and wants a different
-  time, or says they want a different agent.
+USE WHEN: The customer already has a booked viewing, has given their full name
+  and booking ID, and wants a different time or a different agent.
 DO NOT USE: Do not use for a first booking (use book_viewing) or to cancel
   (use cancel_viewing).
-INPUT: customer_name (required string), property_id (required string),
-  new_time (required string, exactly 'YYYY-MM-DD HH:MM' in 24-hour time,
-  between 10:00 and 18:00), different_agent (optional boolean, true only if
-  the customer asks for another agent).
+INPUT: customer_name (required string), booking_id (required string, e.g.
+  'PT-7K2M9Q'), new_time (required string, exactly 'YYYY-MM-DD HH:MM' in
+  24-hour time, between 10:00 and 18:00), different_agent (optional boolean,
+  true only if the customer asks for another agent).
 RETURNS: Dictionary with status ('success' or 'error') and a message. If the
   new slot is not available, the message contains the free slots as numbered
   lines."""
@@ -203,12 +204,12 @@ cancel_viewing_declaration = types.FunctionDeclaration(
                 type="STRING",
                 description="Full name of the customer whose viewing is being cancelled.",
             ),
-            "property_id": types.Schema(
+            "booking_id": types.Schema(
                 type="STRING",
-                description="The property ID of the viewing to cancel.",
+                description="Booking ID from the confirmation (e.g., 'PT-7K2M9Q').",
             ),
         },
-        required=["customer_name", "property_id"],
+        required=["customer_name", "booking_id"],
     ),
 )
 
@@ -222,9 +223,9 @@ reschedule_viewing_declaration = types.FunctionDeclaration(
                 type="STRING",
                 description="Full name of the customer rescheduling the viewing.",
             ),
-            "property_id": types.Schema(
+            "booking_id": types.Schema(
                 type="STRING",
-                description="The property ID of the viewing to reschedule.",
+                description="Booking ID from the confirmation (e.g., 'PT-7K2M9Q').",
             ),
             "new_time": types.Schema(
                 type="STRING",
@@ -235,7 +236,7 @@ reschedule_viewing_declaration = types.FunctionDeclaration(
                 description="Optional boolean, true only if the customer asks for a different agent.",
             ),
         },
-        required=["customer_name", "property_id", "new_time"],
+        required=["customer_name", "booking_id", "new_time"],
     ),
 )
 
@@ -351,11 +352,11 @@ CORE RULES:
    - Always verify that the property exists and is available using search_properties before calling book_viewing, even if the customer directly requests booking a specific property ID.
    - Before EVERY book_viewing call, first call search_properties with that property_id in the same turn, even if the customer already gave the property, day, time and name. Never call book_viewing without searching first.
    - Never tell the customer an agent's name, an agent's schedule, or whose slot is free or taken before a booking is confirmed. If a time is not available, just say that time is not available and show the numbered slots.
-   - After a booking succeeds, confirm the property, the day, date and time (with AM or PM) and say that our agent <agent name from the result> will contact them.
+   - After a booking succeeds, confirm the property, the day, date and time (with AM or PM), tell the customer their Booking ID (from the result) and that it is needed to cancel or reschedule, and say that our agent <agent name from the result> will contact them.
    - If the customer has not told you which day they want to view a property, do NOT call find_free_slots. First ask which day suits them. Use the CALENDAR to turn kal, parson or a weekday name into a date. After the customer gives the day, call find_free_slots and show the slots exactly as numbered lines.
    - If a requested time is not available, never just say no. Politely say that the time is not available, then show that day's free slots exactly as the numbered lines the tool returned, and ask which one the customer prefers.
-   - If the customer wants to change a booking, use reschedule_viewing (same agent unless they ask for a different one). If they want to cancel, use cancel_viewing. If you do not have the customer's name or the property, ask for them first.
-   - If the customer asks about their own booking (for example 'meri booking dekho', 'kya meri booking hai', 'my booking'), ask for their name if you do not have it, then call find_my_bookings with that name. Tell them the property, day, date and time (with AM or PM) exactly as the tool returned. If nothing is found, say so politely and ask for the exact name and property ID they booked with. If they then want to change or cancel, use the property ID from the result. Do not mention agents.
+   - For cancel or reschedule always ask for the full name AND the booking ID before calling cancel_viewing or reschedule_viewing (use reschedule_viewing with the same agent unless they ask for a different one).
+   - If the customer asks about their own booking (for example 'meri booking dekho', 'kya meri booking hai', 'my booking'), ask for their name if you do not have it, then call find_my_bookings with that name. Tell them the property, day, date and time (with AM or PM) exactly as the tool returned. If nothing is found, say so politely and ask for the exact name and Booking ID from their confirmation. Do not mention agents.
    - Reply in the customer's language.
 7. Language Handling:
    - Understand English and Roman Urdu fluently.

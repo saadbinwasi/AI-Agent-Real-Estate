@@ -318,7 +318,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                 # Prepare temp properties/slots for Checks 6 & 7
                 primary_pid, other_pid, slot_1, slot_2, _ = await _find_bookable_property_and_slot(session)
 
-                # Check 6: Same error for wrong name vs no booking (on temp data)
+                # Check 6: Same error for wrong name vs wrong/missing booking ID (on temp data)
                 setup_res = _extract_result_dict(
                     await session.call_tool(
                         "desk_book_viewing",
@@ -329,7 +329,8 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                         },
                     )
                 )
-                if setup_res.get("status") != "success":
+                setup_bid = str(setup_res.get("booking_id", "")).strip()
+                if setup_res.get("status") != "success" or not setup_bid.startswith("PT-"):
                     record(
                         "Same error for wrong name vs no booking",
                         False,
@@ -339,13 +340,13 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                     wrong_name_cancel = _extract_result_dict(
                         await session.call_tool(
                             "desk_cancel_viewing",
-                            {"customer_name": "Wrong Customer", "property_id": primary_pid},
+                            {"customer_name": "Wrong Customer", "booking_id": setup_bid},
                         )
                     )
                     no_booking_cancel = _extract_result_dict(
                         await session.call_tool(
                             "desk_cancel_viewing",
-                            {"customer_name": "Ayesha Khan", "property_id": other_pid},
+                            {"customer_name": "Ayesha Khan", "booking_id": "PT-ZZZZ99"},
                         )
                     )
                     wrong_name_resched = _extract_result_dict(
@@ -353,7 +354,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                             "desk_reschedule_viewing",
                             {
                                 "customer_name": "Wrong Customer",
-                                "property_id": primary_pid,
+                                "booking_id": setup_bid,
                                 "new_time": slot_2,
                             },
                         )
@@ -363,18 +364,24 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                             "desk_reschedule_viewing",
                             {
                                 "customer_name": "Ayesha Khan",
-                                "property_id": other_pid,
+                                "booking_id": "PT-ZZZZ99",
                                 "new_time": slot_2,
                             },
                         )
                     )
+                    expected_err = (
+                        "No future booked viewing found for that name and booking ID. "
+                        "Please confirm your full name and booking ID."
+                    )
                     cancel_same = (
                         wrong_name_cancel.get("status") == "error"
-                        and wrong_name_cancel.get("message") == no_booking_cancel.get("message")
+                        and wrong_name_cancel.get("message") == expected_err
+                        and no_booking_cancel.get("message") == expected_err
                     )
                     resched_same = (
                         wrong_name_resched.get("status") == "error"
-                        and wrong_name_resched.get("message") == no_booking_resched.get("message")
+                        and wrong_name_resched.get("message") == expected_err
+                        and no_booking_resched.get("message") == expected_err
                     )
                     record(
                         "Same error for wrong name vs no booking",
@@ -382,7 +389,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                         f"cancel_msg='{wrong_name_cancel.get('message')}'",
                     )
 
-                # Check 7: book -> find_my_bookings -> cancel round trip (on temp data)
+                # Check 7: book -> find_my_bookings -> cancel round trip using booking_id (on temp data)
                 book_res = _extract_result_dict(
                     await session.call_tool(
                         "desk_book_viewing",
@@ -393,6 +400,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                         },
                     )
                 )
+                booking_id = str(book_res.get("booking_id", "")).strip()
                 found_before = _extract_result_dict(
                     await session.call_tool(
                         "desk_find_my_bookings",
@@ -402,7 +410,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                 cancel_res = _extract_result_dict(
                     await session.call_tool(
                         "desk_cancel_viewing",
-                        {"customer_name": "Zainab Tariq", "property_id": other_pid},
+                        {"customer_name": "Zainab Tariq", "booking_id": booking_id},
                     )
                 )
                 found_after = _extract_result_dict(
@@ -415,11 +423,15 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                     str(b.get("property_id", "")).strip()
                     for b in found_before.get("bookings", [])
                 ]
+                id_hidden_in_lookup = booking_id not in json.dumps(found_before)
                 round_trip_ok = (
                     book_res.get("status") == "success"
+                    and booking_id.startswith("PT-")
+                    and len(booking_id) == 9
                     and found_before.get("status") == "success"
                     and found_before.get("count") == 1
                     and other_pid in before_pids
+                    and id_hidden_in_lookup
                     and cancel_res.get("status") == "success"
                     and found_after.get("status") == "success"
                     and found_after.get("count") == 0
@@ -427,7 +439,7 @@ async def _run_http_checks(url: str, valid_token: str, results: List[Tuple[str, 
                 record(
                     "book -> find_my_bookings -> cancel round trip",
                     round_trip_ok,
-                    f"book={book_res.get('status')}, before_count={found_before.get('count')}, cancel={cancel_res.get('status')}, after_count={found_after.get('count')}",
+                    f"booking_id={booking_id}, book={book_res.get('status')}, before_count={found_before.get('count')}, id_hidden={id_hidden_in_lookup}, cancel={cancel_res.get('status')}, after_count={found_after.get('count')}",
                 )
 
     # Check 4: Wrong token refused (verify HTTP 401 and MCP client refusal)

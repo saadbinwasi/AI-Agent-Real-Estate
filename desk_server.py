@@ -294,12 +294,12 @@ def desk_find_my_bookings(
 
 def desk_cancel_viewing(
     customer_name: str,
-    property_id: str,
+    booking_id: str,
 ) -> Dict[str, Any]:
     try:
         arg_err = _validate_text_args(
             customer_name=customer_name,
-            property_id=property_id,
+            booking_id=booking_id,
         )
         if arg_err:
             return arg_err
@@ -309,7 +309,7 @@ def desk_cancel_viewing(
         with _write_lock:
             result = cancel_viewing(
                 customer_name=customer_name,
-                property_id=property_id,
+                booking_id=booking_id,
             )
         return _sanitize_agent_result(result, "cancelling the viewing")
     except Exception:
@@ -318,14 +318,14 @@ def desk_cancel_viewing(
 
 def desk_reschedule_viewing(
     customer_name: str,
-    property_id: str,
+    booking_id: str,
     new_time: str,
     different_agent: bool = False,
 ) -> Dict[str, Any]:
     try:
         arg_err = _validate_text_args(
             customer_name=customer_name,
-            property_id=property_id,
+            booking_id=booking_id,
             new_time=new_time,
         )
         if arg_err:
@@ -336,7 +336,7 @@ def desk_reschedule_viewing(
         with _write_lock:
             result = reschedule_viewing(
                 customer_name=customer_name,
-                property_id=property_id,
+                booking_id=booking_id,
                 new_time=new_time,
                 different_agent=different_agent,
             )

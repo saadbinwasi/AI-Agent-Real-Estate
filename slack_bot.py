@@ -18,6 +18,7 @@ import re
 import sys
 import threading
 from collections import deque
+from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
 from dotenv import load_dotenv
@@ -29,6 +30,8 @@ from slack_bolt import App
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 from brain import build_system_instruction, call_gemini_with_retry, clean_reply
+import chat_log
+import followups
 import guards
 
 DESK_SERVER_URL = "http://127.0.0.1:8765/mcp"
@@ -245,6 +248,10 @@ class SlackDeskBot:
         self.desk_url = desk_url
         self.histories: Dict[str, List[types.Content]] = {}
         self.history_locks: Dict[str, threading.Lock] = {}
+        self.chat_sessions: Dict[str, Tuple[str, str]] = {}
+        self.chat_messages: Dict[str, List[Dict[str, Any]]] = {}
+        self.customer_names: Dict[str, str] = {}
+        self.user_name_cache: Dict[str, str] = {}
         self._meta_lock = threading.Lock()
         self._seen_events: deque[Tuple[str, str]] = deque(maxlen=500)
 
@@ -255,6 +262,64 @@ class SlackDeskBot:
                 lock = threading.Lock()
                 self.history_locks[conv_key] = lock
             return lock
+
+    def _record_and_save_slack_chat(
+        self,
+        conv_key: str,
+        user_text: str,
+        reply_text: str,
+        *,
+        user_id: Optional[str] = None,
+        customer_name: Optional[str] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+        had_error: bool = False,
+        guard_blocked: bool = False,
+        opted_out: bool = False,
+    ) -> None:
+        """Save Slack conversation via chat_log.save_chat with Slack metadata; never raises."""
+        try:
+            chat_id, started_at = self.chat_sessions.get(conv_key, ("", ""))
+            if not chat_id:
+                chat_id = chat_log.new_chat_id()
+                started_at = datetime.now().strftime(chat_log.TIME_FORMAT)
+                self.chat_sessions[conv_key] = (chat_id, started_at)
+
+            if customer_name and str(customer_name).strip():
+                self.customer_names[conv_key] = str(customer_name).strip()
+
+            log_msgs = self.chat_messages.setdefault(conv_key, [])
+            log_msgs.append({"role": "user", "content": str(user_text or ""), "error": False, "tools": []})
+            log_msgs.append(
+                {
+                    "role": "assistant",
+                    "content": str(reply_text or ""),
+                    "error": bool(had_error or guard_blocked),
+                    "tools": list(tools or []),
+                }
+            )
+
+            chat_log.save_chat(chat_id, started_at, log_msgs)
+            path = chat_log.CHAT_DIR / f"{chat_id}.json"
+            if path.exists():
+                data = json.loads(path.read_text(encoding="utf-8"))
+                data["channel"] = "slack"
+                data["contact_ref"] = str(user_id or "")
+                known_name = self.customer_names.get(conv_key, "")
+                if known_name and not data.get("customer_name"):
+                    data["customer_name"] = known_name
+                if guard_blocked:
+                    data["guard_blocked"] = True
+                    data["had_error"] = True
+                if opted_out or followups.is_opt_out_text(user_text):
+                    data["opted_out"] = True
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+                os.replace(tmp, path)
+
+            if user_id and (opted_out or followups.is_opt_out_text(user_text)):
+                followups.mark_slack_opt_out(user_id)
+        except Exception as exc:
+            print(f"[Warning] Failed to save Slack chat: {type(exc).__name__}", file=sys.stderr)
 
     def mark_event_seen(self, channel: str, ts: str) -> bool:
         """Return True if this (channel, ts) was not seen recently; False if duplicate."""
@@ -272,14 +337,37 @@ class SlackDeskBot:
         conv_key: str,
         user_text: str,
         user_id: Optional[str] = None,
+        customer_name: Optional[str] = None,
     ) -> str:
         """Run the 5-turn Gemini + MCP tool loop for one Slack message."""
         if not user_text.strip():
             return "Assalam-o-Alaikum! How can I help you find or book a property viewing in Karachi today?"
 
+        opted_out = followups.is_opt_out_text(user_text)
+
         ok_input, blocked_reply, guard_name = guards.check_input(user_id, user_text)
         if not ok_input:
             guards.log_event("slack", user_id, guard_name, "blocked", user_text)
+            lock = self._get_lock(conv_key)
+            with lock:
+                self._record_and_save_slack_chat(
+                    conv_key,
+                    user_text,
+                    blocked_reply,
+                    user_id=user_id,
+                    customer_name=customer_name,
+                    tools=[
+                        {
+                            "name": f"guard_{guard_name}",
+                            "args": {},
+                            "result": {"status": "blocked"},
+                            "summary": blocked_reply,
+                        }
+                    ],
+                    had_error=True,
+                    guard_blocked=True,
+                    opted_out=opted_out,
+                )
             return blocked_reply
 
         redacted_text = guards.redact(user_text)
@@ -301,6 +389,8 @@ class SlackDeskBot:
                 temperature=0.2,
             )
 
+            turn_tools: List[Dict[str, Any]] = []
+            turn_guard_blocked = False
             final_reply: Optional[str] = None
             for _turn in range(MAX_TOOL_TURNS):
                 try:
@@ -312,6 +402,17 @@ class SlackDeskBot:
                     )
                 except Exception as exc:
                     print(f"[Error] Gemini API request failed: {type(exc).__name__}", file=sys.stderr)
+                    self._record_and_save_slack_chat(
+                        conv_key,
+                        redacted_text,
+                        SERVICE_BUSY_REPLY,
+                        user_id=user_id,
+                        customer_name=customer_name,
+                        tools=turn_tools,
+                        had_error=True,
+                        guard_blocked=turn_guard_blocked,
+                        opted_out=opted_out,
+                    )
                     return SERVICE_BUSY_REPLY
 
                 function_calls = getattr(response, "function_calls", None)
@@ -325,15 +426,33 @@ class SlackDeskBot:
                         fn_args = dict(fc.args or {})
                         if fn_name not in ALLOWED_CUSTOMER_TOOLS:
                             guards.log_event("slack", user_id, "tool_allowlist", "blocked", fn_name)
+                            turn_guard_blocked = True
                             tool_result = {
                                 "status": "error",
                                 "message": f"Tool '{fn_name}' is not allowed.",
                             }
+                            turn_tools.append(
+                                {
+                                    "name": fn_name,
+                                    "args": fn_args,
+                                    "result": {"status": "blocked"},
+                                    "summary": tool_result["message"],
+                                }
+                            )
                         else:
                             ok_id, id_reply = guards.check_identity(user_id, fn_name, fn_args)
                             if not ok_id:
                                 guards.log_event("slack", user_id, "identity_check", "blocked", fn_name)
+                                turn_guard_blocked = True
                                 tool_result = {"status": "error", "message": id_reply}
+                                turn_tools.append(
+                                    {
+                                        "name": fn_name,
+                                        "args": fn_args,
+                                        "result": {"status": "blocked"},
+                                        "summary": id_reply,
+                                    }
+                                )
                             else:
                                 try:
                                     tool_result = asyncio.run(
@@ -349,6 +468,17 @@ class SlackDeskBot:
                                         f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
                                         file=sys.stderr,
                                     )
+                                    self._record_and_save_slack_chat(
+                                        conv_key,
+                                        redacted_text,
+                                        SERVICE_BUSY_REPLY,
+                                        user_id=user_id,
+                                        customer_name=customer_name,
+                                        tools=turn_tools,
+                                        had_error=True,
+                                        guard_blocked=turn_guard_blocked,
+                                        opted_out=opted_out,
+                                    )
                                     return SERVICE_BUSY_REPLY
 
                                 locked, _ = guards.note_tool_result(
@@ -358,12 +488,23 @@ class SlackDeskBot:
                                 )
                                 if locked:
                                     guards.log_event("slack", user_id, "lockout", "blocked", fn_name)
+                                    turn_guard_blocked = True
                                 if (
                                     fn_name == "desk_book_viewing"
                                     and isinstance(tool_result, dict)
                                     and tool_result.get("status") == "success"
                                 ):
                                     guards.note_booking(user_id, str(fn_args.get("customer_name", "")))
+                                turn_tools.append(
+                                    {
+                                        "name": fn_name,
+                                        "args": fn_args,
+                                        "result": tool_result if isinstance(tool_result, dict) else {},
+                                        "summary": str(tool_result.get("message", ""))[:300]
+                                        if isinstance(tool_result, dict)
+                                        else str(tool_result)[:300],
+                                    }
+                                )
 
                         tool_parts.append(
                             types.Part.from_function_response(
@@ -406,6 +547,17 @@ class SlackDeskBot:
                 )
 
             self.histories[conv_key] = _trim_history(working_contents, MAX_HISTORY_MESSAGES)
+            self._record_and_save_slack_chat(
+                conv_key,
+                redacted_text,
+                final_reply,
+                user_id=user_id,
+                customer_name=customer_name,
+                tools=turn_tools,
+                had_error=turn_guard_blocked,
+                guard_blocked=turn_guard_blocked,
+                opted_out=opted_out,
+            )
             return final_reply
 
 
@@ -441,6 +593,25 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
     except Exception as exc:
         print(f"[Warning] Could not resolve bot user ID via auth_test: {type(exc).__name__}", file=sys.stderr)
 
+    def _resolve_user_name(slack_user_id: Optional[str]) -> Optional[str]:
+        if not slack_user_id:
+            return None
+        cached = desk_bot.user_name_cache.get(slack_user_id)
+        if cached is not None:
+            return cached or None
+        try:
+            info = app.client.users_info(user=slack_user_id)
+            user_obj = info.get("user") or {}
+            profile = user_obj.get("profile") or {}
+            resolved = str(
+                profile.get("real_name") or profile.get("display_name") or user_obj.get("real_name") or ""
+            ).strip()
+            desk_bot.user_name_cache[slack_user_id] = resolved
+            return resolved or None
+        except Exception:
+            desk_bot.user_name_cache[slack_user_id] = ""
+            return None
+
     @app.event("app_mention")
     def handle_mention(event: Dict[str, Any], say: Any) -> None:
         if _is_bot_event(event, bot_user_id):
@@ -456,7 +627,9 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
         user_text = _strip_bot_mention(str(event.get("text", "")), bot_user_id)
 
         try:
-            reply = desk_bot.handle_user_message(conv_key, user_text, user_id=slack_user_id)
+            reply = desk_bot.handle_user_message(
+                conv_key, user_text, user_id=slack_user_id, customer_name=_resolve_user_name(slack_user_id)
+            )
         except Exception as exc:
             print(f"[Error] Unexpected failure handling mention: {type(exc).__name__}", file=sys.stderr)
             reply = SERVICE_BUSY_REPLY
@@ -482,7 +655,9 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
         user_text = _strip_bot_mention(str(event.get("text", "")), bot_user_id)
 
         try:
-            reply = desk_bot.handle_user_message(conv_key, user_text, user_id=slack_user_id)
+            reply = desk_bot.handle_user_message(
+                conv_key, user_text, user_id=slack_user_id, customer_name=_resolve_user_name(slack_user_id)
+            )
         except Exception as exc:
             print(f"[Error] Unexpected failure handling DM: {type(exc).__name__}", file=sys.stderr)
             reply = SERVICE_BUSY_REPLY
