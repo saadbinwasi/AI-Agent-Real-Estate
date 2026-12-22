@@ -22,6 +22,7 @@ from slack_sdk import WebClient
 
 import brain
 import chat_log
+import durable
 import followups
 import guards
 
@@ -226,12 +227,34 @@ def run_send_pass(
         "cancelled": 0,
         "retried": 0,
         "failed": 0,
+        "send_unknown": 0,
     }
 
     for row in rows:
-        if row.get("status") != "approved":
-            continue
         fid = row.get("followup_id", "")
+        status = row.get("status", "")
+
+        # Crash recovery: an item still in 'sending' after restart must NOT be re-sent
+        if status == "sending":
+            if followups.transition_approved_item(
+                fid,
+                "send_unknown",
+                actor="worker",
+                reason="interrupted_while_sending",
+                now=cur_now,
+                expected_statuses=("sending",),
+            ):
+                durable.save_state(
+                    "followup_checkpoints",
+                    fid,
+                    {"step": "marked", "status": "send_unknown", "ts": time.time()},
+                )
+                counts["send_unknown"] += 1
+                print(f"[send_unknown] id={fid} status=send_unknown reason=interrupted_while_sending")
+            continue
+
+        if status != "approved":
+            continue
 
         # (1) Quiet window check
         if followups.in_quiet_window(cur_now):
@@ -245,26 +268,46 @@ def run_send_pass(
             if followups.transition_approved_item(
                 fid, "expired", actor="worker", reason="approval_expired", now=cur_now
             ):
+                durable.save_state(
+                    "followup_checkpoints",
+                    fid,
+                    {"step": "marked", "status": "expired", "ts": time.time()},
+                )
                 counts["expired"] += 1
                 print(f"[expired] id={fid} reason=approval_expired")
             continue
 
-        # (3) Re-check live state right before sending
-        chat = followups.get_chat_by_id(row.get("chat_id", ""))
-        ok_send, reason = followups.recheck_before_send(row, chat, now=cur_now, prop_by_id=prop_by_id)
-        if not ok_send:
-            if followups.transition_approved_item(
-                fid, "cancelled", actor="worker", reason=reason, now=cur_now
-            ):
-                counts["cancelled"] += 1
-                print(f"[cancelled] id={fid} reason={reason}")
-            continue
+        cp = durable.load_state("followup_checkpoints", fid) or {}
+        cp_step = cp.get("step", "")
+
+        # (3) Re-check live state right before sending (skip if already past recheck/claim)
+        if cp_step not in ("recheck_done", "claimed", "sent", "marked"):
+            chat = followups.get_chat_by_id(row.get("chat_id", ""))
+            ok_send, reason = followups.recheck_before_send(row, chat, now=cur_now, prop_by_id=prop_by_id)
+            if not ok_send:
+                if followups.transition_approved_item(
+                    fid, "cancelled", actor="worker", reason=reason, now=cur_now
+                ):
+                    durable.save_state(
+                        "followup_checkpoints",
+                        fid,
+                        {"step": "marked", "status": "cancelled", "ts": time.time()},
+                    )
+                    counts["cancelled"] += 1
+                    print(f"[cancelled] id={fid} reason={reason}")
+                continue
+            durable.save_state("followup_checkpoints", fid, {"step": "recheck_done", "ts": time.time()})
 
         text_to_send = followups.sanitize_followup_text(row.get("final_text") or row.get("draft"))
         if not text_to_send:
             if followups.transition_approved_item(
                 fid, "cancelled", actor="worker", reason="empty_after_filter", now=cur_now
             ):
+                durable.save_state(
+                    "followup_checkpoints",
+                    fid,
+                    {"step": "marked", "status": "cancelled", "ts": time.time()},
+                )
                 counts["cancelled"] += 1
                 print(f"[cancelled] id={fid} reason=empty_after_filter")
             continue
@@ -276,47 +319,86 @@ def run_send_pass(
             if followups.transition_approved_item(
                 fid, "approved_manual", actor="worker", reason="no_contact_channel", now=cur_now
             ):
+                durable.save_state(
+                    "followup_checkpoints",
+                    fid,
+                    {"step": "marked", "status": "approved_manual", "ts": time.time()},
+                )
                 counts["approved_manual"] += 1
                 print(f"[manual] id={fid} status=approved_manual")
             continue
 
         if channel == "slack":
-            err_msg = ""
-            ok_delivered = False
-            try:
-                ok_delivered = bool(deliver_slack(contact_ref, text_to_send))
-                if not ok_delivered:
-                    err_msg = "slack_returned_false"
-            except Exception as exc:
-                err_msg = type(exc).__name__
+            claim_id = f"followup-{fid}"
+            if cp_step not in ("claimed", "sent", "marked"):
+                durable.claim_key("followup_claims", claim_id, ttl_seconds=7 * 86400)
+                durable.save_state("followup_checkpoints", fid, {"step": "claimed", "ts": time.time()})
+                durable.maybe_crash("after_claim")
 
-            if ok_delivered:
-                if followups.transition_approved_item(
+            if cp_step not in ("sent", "marked"):
+                if not followups.transition_approved_item(
                     fid,
-                    "sent",
+                    "sending",
                     actor="worker",
-                    reason="sent_slack",
-                    sent_at=followups.format_timestamp(cur_now),
+                    reason="sending_slack",
                     now=cur_now,
+                    expected_statuses=("approved",),
                 ):
-                    counts["sent"] += 1
-                    print(f"[sent] id={fid} channel=slack status=sent")
-            else:
-                new_status, attempts = followups.record_send_failure(
-                    fid, err_msg, max_tries=followups.MAX_SEND_RETRIES, now=cur_now
+                    continue
+
+                err_msg = ""
+                ok_delivered = False
+                try:
+                    ok_delivered = bool(deliver_slack(contact_ref, text_to_send))
+                    if not ok_delivered:
+                        err_msg = "slack_returned_false"
+                except Exception as exc:
+                    err_msg = type(exc).__name__
+
+                if not ok_delivered:
+                    new_status, attempts = followups.record_send_failure(
+                        fid, err_msg, max_tries=followups.MAX_SEND_RETRIES, now=cur_now
+                    )
+                    durable.clear_state("followup_checkpoints", fid)
+                    durable.clear_state("followup_claims", claim_id)
+                    if new_status == "failed":
+                        counts["failed"] += 1
+                        print(f"[failed] id={fid} channel=slack attempts={attempts} err={err_msg}")
+                    elif new_status == "approved":
+                        counts["retried"] += 1
+                        print(f"[retry] id={fid} channel=slack attempt={attempts}/{followups.MAX_SEND_RETRIES} err={err_msg}")
+                    continue
+
+                durable.save_state("followup_checkpoints", fid, {"step": "sent", "ts": time.time()})
+                durable.maybe_crash("after_send")
+
+            if followups.transition_approved_item(
+                fid,
+                "sent",
+                actor="worker",
+                reason="sent_slack",
+                sent_at=followups.format_timestamp(cur_now),
+                now=cur_now,
+                expected_statuses=("sending", "approved"),
+            ):
+                durable.save_state(
+                    "followup_checkpoints",
+                    fid,
+                    {"step": "marked", "status": "sent", "ts": time.time()},
                 )
-                if new_status == "failed":
-                    counts["failed"] += 1
-                    print(f"[failed] id={fid} channel=slack attempts={attempts} err={err_msg}")
-                elif new_status == "approved":
-                    counts["retried"] += 1
-                    print(f"[retry] id={fid} channel=slack attempt={attempts}/{followups.MAX_SEND_RETRIES} err={err_msg}")
+                counts["sent"] += 1
+                print(f"[sent] id={fid} channel=slack status=sent")
             continue
 
         # Unknown channel -> manual fallback
         if followups.transition_approved_item(
             fid, "approved_manual", actor="worker", reason="unsupported_channel", now=cur_now
         ):
+            durable.save_state(
+                "followup_checkpoints",
+                fid,
+                {"step": "marked", "status": "approved_manual", "ts": time.time()},
+            )
             counts["approved_manual"] += 1
             print(f"[manual] id={fid} status=approved_manual")
 

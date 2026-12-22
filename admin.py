@@ -670,6 +670,7 @@ def render_followups(agent_name: str, areas_text: Optional[str] = None) -> None:
 
     pending = [r for r in visible if r.get("status") == "pending_approval"]
     manual_ready = [r for r in visible if r.get("status") == "approved_manual"]
+    check_manual = [r for r in visible if r.get("status") == "send_unknown"]
 
     st.markdown(
         '<div class="section-note">Customers who went silent after seeing properties in your areas. '
@@ -677,7 +678,7 @@ def render_followups(agent_name: str, areas_text: Optional[str] = None) -> None:
         unsafe_allow_html=True,
     )
 
-    if not pending and not manual_ready:
+    if not pending and not manual_ready and not check_manual:
         empty_box("No follow-ups pending approval or waiting to be sent manually in your areas.")
         return
 
@@ -738,6 +739,23 @@ def render_followups(agent_name: str, areas_text: Optional[str] = None) -> None:
                 f'<span class="booking-name">{esc(cname)}</span>'
                 f'<span class="tag tag-ok">Ready to send manually</span></div>'
                 f'<div class="booking-meta">{esc(fid)} &middot; {esc(item.get("areas", ""))} &middot; {esc(item.get("channel") or "web")}</div>'
+                f'<div style="margin-top:8px;font-size:0.9rem;color:#1B2430;">{esc(text_out)}</div>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+    if check_manual:
+        st.markdown("#### Check manually")
+        for item in check_manual:
+            fid = item.get("followup_id", "")
+            cname = item.get("customer_name") or "Guest"
+            text_out = item.get("final_text") or item.get("draft") or ""
+            st.markdown(
+                '<div class="booking-card">'
+                '<div class="booking-top">'
+                f'<span class="booking-name">{esc(cname)}</span>'
+                '<span class="tag tag-err">Check manually</span></div>'
+                f'<div class="booking-meta">{esc(fid)} &middot; {esc(item.get("areas", ""))} &middot; {esc(item.get("channel") or "web")} &middot; {esc(item.get("reason", ""))}</div>'
                 f'<div style="margin-top:8px;font-size:0.9rem;color:#1B2430;">{esc(text_out)}</div>'
                 '</div>',
                 unsafe_allow_html=True,

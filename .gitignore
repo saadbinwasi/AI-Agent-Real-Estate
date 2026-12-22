@@ -11,3 +11,4 @@ linked_customers.json
 property_docs/.embeddings.json
 followups.csv
 followup_log.csv
+state/

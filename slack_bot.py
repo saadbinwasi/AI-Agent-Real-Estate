@@ -17,6 +17,7 @@ import os
 import re
 import sys
 import threading
+import time
 from collections import deque
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -31,8 +32,13 @@ from slack_bolt.adapter.socket_mode import SocketModeHandler
 
 from brain import build_system_instruction, call_gemini_with_retry, clean_reply
 import chat_log
+import customer_memory
+import durable
 import followups
 import guards
+
+HISTORY_TTL_SECONDS = 48 * 3600
+EVENT_CLAIM_TTL_SECONDS = 7 * 86400
 
 DESK_SERVER_URL = "http://127.0.0.1:8765/mcp"
 GEMINI_MODEL = "gemini-3.1-flash-lite"
@@ -247,13 +253,128 @@ class SlackDeskBot:
         self.desk_token = desk_token
         self.desk_url = desk_url
         self.histories: Dict[str, List[types.Content]] = {}
+        self.persisted_histories: Dict[str, List[Dict[str, Any]]] = {}
         self.history_locks: Dict[str, threading.Lock] = {}
         self.chat_sessions: Dict[str, Tuple[str, str]] = {}
         self.chat_messages: Dict[str, List[Dict[str, Any]]] = {}
         self.customer_names: Dict[str, str] = {}
         self.user_name_cache: Dict[str, str] = {}
         self._meta_lock = threading.Lock()
-        self._seen_events: deque[Tuple[str, str]] = deque(maxlen=500)
+        self._seen_events: deque[str] = deque(maxlen=500)
+        self._load_persisted_state()
+
+    def _load_persisted_state(self) -> None:
+        """Reload unexpired per-conversation Slack histories, chat IDs, and names from state/."""
+        try:
+            saved = durable.load_state("slack_conversations")
+            if not isinstance(saved, dict):
+                return
+            cutoff = time.time() - HISTORY_TTL_SECONDS
+            for conv_key, rec in saved.items():
+                if not isinstance(rec, dict):
+                    continue
+                chat_id = str(rec.get("chat_id", "")).strip()
+                started_at = str(rec.get("started_at", "")).strip()
+                if chat_id and started_at:
+                    self.chat_sessions[conv_key] = (chat_id, started_at)
+                    chat_path = chat_log.CHAT_DIR / f"{chat_id}.json"
+                    if chat_path.exists():
+                        try:
+                            existing = json.loads(chat_path.read_text(encoding="utf-8"))
+                            reloaded_msgs = []
+                            for m in existing.get("messages") or []:
+                                reloaded_tools = [
+                                    {
+                                        "name": t.get("name", ""),
+                                        "args": t.get("args") or {},
+                                        "result": {"status": t.get("status", "")},
+                                        "summary": t.get("summary", ""),
+                                    }
+                                    for t in (m.get("tools") or [])
+                                ]
+                                reloaded_msgs.append(
+                                    {
+                                        "role": m.get("role", "assistant"),
+                                        "content": m.get("content", ""),
+                                        "error": bool(m.get("error")),
+                                        "tools": reloaded_tools,
+                                    }
+                                )
+                            if reloaded_msgs:
+                                self.chat_messages[conv_key] = reloaded_msgs
+                        except Exception:
+                            pass
+                cname = str(rec.get("customer_name", "")).strip()
+                if cname:
+                    self.customer_names[conv_key] = cname
+
+                kept: List[Dict[str, Any]] = []
+                for item in rec.get("history") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    try:
+                        ts_val = float(item.get("ts", 0))
+                    except (TypeError, ValueError):
+                        continue
+                    if ts_val < cutoff:
+                        continue
+                    role = str(item.get("role", ""))
+                    text = str(item.get("text", ""))
+                    if role in ("user", "model") and text:
+                        kept.append({"role": role, "text": text, "ts": ts_val})
+
+                if len(kept) > MAX_HISTORY_MESSAGES:
+                    kept = kept[-MAX_HISTORY_MESSAGES:]
+                while kept and kept[0]["role"] != "user":
+                    kept.pop(0)
+
+                self.persisted_histories[conv_key] = kept
+                self.histories[conv_key] = [
+                    types.Content(role=h["role"], parts=[types.Part.from_text(text=h["text"])])
+                    for h in kept
+                ]
+        except Exception as exc:
+            print(f"[Warning] Failed to reload Slack state: {type(exc).__name__}", file=sys.stderr)
+
+    def _persist_conv_state(
+        self,
+        conv_key: str,
+        *,
+        add_user_text: Optional[str] = None,
+        add_model_text: Optional[str] = None,
+    ) -> None:
+        """Persist redacted history (<=20 msgs, <=48h), chat_id, started_at, customer_name."""
+        try:
+            now_ts = time.time()
+            cutoff = now_ts - HISTORY_TTL_SECONDS
+            hist = [
+                h
+                for h in self.persisted_histories.get(conv_key, [])
+                if float(h.get("ts", 0)) >= cutoff
+            ]
+            if add_user_text is not None:
+                hist.append({"role": "user", "text": guards.redact(add_user_text), "ts": now_ts})
+            if add_model_text is not None:
+                hist.append({"role": "model", "text": str(add_model_text), "ts": now_ts})
+            if len(hist) > MAX_HISTORY_MESSAGES:
+                hist = hist[-MAX_HISTORY_MESSAGES:]
+            while hist and hist[0]["role"] != "user":
+                hist.pop(0)
+            self.persisted_histories[conv_key] = hist
+
+            chat_id, started_at = self.chat_sessions.get(conv_key, ("", ""))
+            durable.save_state(
+                "slack_conversations",
+                conv_key,
+                {
+                    "chat_id": chat_id,
+                    "started_at": started_at,
+                    "customer_name": self.customer_names.get(conv_key, ""),
+                    "history": hist,
+                },
+            )
+        except Exception as exc:
+            print(f"[Warning] Failed to persist Slack state: {type(exc).__name__}", file=sys.stderr)
 
     def _get_lock(self, conv_key: str) -> threading.Lock:
         with self._meta_lock:
@@ -320,16 +441,32 @@ class SlackDeskBot:
                 followups.mark_slack_opt_out(user_id)
         except Exception as exc:
             print(f"[Warning] Failed to save Slack chat: {type(exc).__name__}", file=sys.stderr)
+        finally:
+            self._persist_conv_state(conv_key)
 
-    def mark_event_seen(self, channel: str, ts: str) -> bool:
-        """Return True if this (channel, ts) was not seen recently; False if duplicate."""
-        if not channel or not ts:
+    def mark_event_seen(
+        self,
+        channel: str,
+        ts: str,
+        event_id: Optional[str] = None,
+    ) -> bool:
+        """Return True once per event across memory and restarts; False on duplicates."""
+        keys: List[str] = []
+        if channel and ts:
+            keys.append(f"{channel}:{ts}")
+        if event_id:
+            keys.append(f"eid:{event_id}")
+        if not keys:
             return True
-        key = (channel, ts)
         with self._meta_lock:
-            if key in self._seen_events:
-                return False
-            self._seen_events.append(key)
+            for k in keys:
+                if k in self._seen_events:
+                    return False
+            for k in keys:
+                if not durable.claim_key("slack_events", k, ttl_seconds=EVENT_CLAIM_TTL_SECONDS):
+                    return False
+            for k in keys:
+                self._seen_events.append(k)
             return True
 
     def handle_user_message(
@@ -342,6 +479,18 @@ class SlackDeskBot:
         """Run the 5-turn Gemini + MCP tool loop for one Slack message."""
         if not user_text.strip():
             return "Assalam-o-Alaikum! How can I help you find or book a property viewing in Karachi today?"
+
+        if customer_memory.is_forget_request(user_text):
+            lock = self._get_lock(conv_key)
+            with lock:
+                if user_id:
+                    customer_memory.forget_customer(user_id)
+                self.histories.pop(conv_key, None)
+                self.persisted_histories.pop(conv_key, None)
+                self.chat_sessions.pop(conv_key, None)
+                self.chat_messages.pop(conv_key, None)
+                self.customer_names.pop(conv_key, None)
+            return customer_memory.FORGET_REPLY
 
         opted_out = followups.is_opt_out_text(user_text)
 
@@ -371,17 +520,22 @@ class SlackDeskBot:
             return blocked_reply
 
         redacted_text = guards.redact(user_text)
+        lang_tag = customer_memory.detect_language_tag(user_text)
 
         lock = self._get_lock(conv_key)
         with lock:
             prior_history = list(self.histories.get(conv_key, []))
             working_contents = list(prior_history)
+            user_msg_idx = len(working_contents)
             working_contents.append(
                 types.Content(
                     role="user",
                     parts=[types.Part.from_text(text=redacted_text)],
                 )
             )
+
+            profile = customer_memory.load_profile(user_id)
+            profile_hint = customer_memory.format_profile_hint(profile)
 
             config = types.GenerateContentConfig(
                 system_instruction=build_system_instruction(include_faq=True).replace("search_faq", "desk_search_faq"),
@@ -393,11 +547,20 @@ class SlackDeskBot:
             turn_guard_blocked = False
             final_reply: Optional[str] = None
             for _turn in range(MAX_TOOL_TURNS):
+                if profile_hint:
+                    model_contents = list(working_contents)
+                    model_contents[user_msg_idx] = types.Content(
+                        role="user",
+                        parts=[types.Part.from_text(text=f"{profile_hint}\n\n{redacted_text}")],
+                    )
+                else:
+                    model_contents = working_contents
+
                 try:
                     response = call_gemini_with_retry(
                         client=self.gemini_client,
                         model=GEMINI_MODEL,
-                        contents=working_contents,
+                        contents=model_contents,
                         config=config,
                     )
                 except Exception as exc:
@@ -495,6 +658,13 @@ class SlackDeskBot:
                                     and tool_result.get("status") == "success"
                                 ):
                                     guards.note_booking(user_id, str(fn_args.get("customer_name", "")))
+                                customer_memory.update_profile_from_tool(
+                                    user_id,
+                                    fn_name,
+                                    fn_args,
+                                    tool_result,
+                                    preferred_language=lang_tag,
+                                )
                                 turn_tools.append(
                                     {
                                         "name": fn_name,
@@ -547,6 +717,11 @@ class SlackDeskBot:
                 )
 
             self.histories[conv_key] = _trim_history(working_contents, MAX_HISTORY_MESSAGES)
+            self._persist_conv_state(
+                conv_key,
+                add_user_text=redacted_text,
+                add_model_text=final_reply,
+            )
             self._record_and_save_slack_chat(
                 conv_key,
                 redacted_text,
@@ -613,12 +788,13 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
             return None
 
     @app.event("app_mention")
-    def handle_mention(event: Dict[str, Any], say: Any) -> None:
+    def handle_mention(event: Dict[str, Any], say: Any, body: Optional[Dict[str, Any]] = None) -> None:
         if _is_bot_event(event, bot_user_id):
             return
         channel = str(event.get("channel", ""))
         ts = str(event.get("ts", ""))
-        if not desk_bot.mark_event_seen(channel, ts):
+        eid = str((body or {}).get("event_id") or event.get("event_id") or "")
+        if not desk_bot.mark_event_seen(channel, ts, event_id=eid or None):
             return
 
         thread_ts = str(event.get("thread_ts") or ts)
@@ -637,7 +813,7 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
         say(text=guards.filter_output(clean_reply(reply)), thread_ts=thread_ts)
 
     @app.event("message")
-    def handle_direct_message(event: Dict[str, Any], say: Any) -> None:
+    def handle_direct_message(event: Dict[str, Any], say: Any, body: Optional[Dict[str, Any]] = None) -> None:
         if event.get("channel_type") != "im":
             return
         if _is_bot_event(event, bot_user_id):
@@ -645,7 +821,8 @@ def _build_slack_app(bot_token: str, desk_bot: SlackDeskBot) -> App:
 
         channel = str(event.get("channel", ""))
         ts = str(event.get("ts", ""))
-        if not desk_bot.mark_event_seen(channel, ts):
+        eid = str((body or {}).get("event_id") or event.get("event_id") or "")
+        if not desk_bot.mark_event_seen(channel, ts, event_id=eid or None):
             return
 
         user_id = str(event.get("user") or channel)

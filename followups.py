@@ -65,7 +65,9 @@ FOLLOWUP_LOG_FIELDS = ["time", "id", "status", "actor", "reason"]
 VALID_STATUSES = {
     "pending_approval",
     "approved",
+    "sending",
     "sent",
+    "send_unknown",
     "approved_manual",
     "rejected",
     "expired",
@@ -445,14 +447,15 @@ def transition_approved_item(
     reason: str = "",
     sent_at: Optional[str] = None,
     now: Optional[datetime] = None,
+    expected_statuses: tuple[str, ...] = ("approved",),
 ) -> bool:
-    """Atomically transition an 'approved' item (idempotent guard against double-send)."""
+    """Atomically transition an item in expected_statuses (idempotent guard against double-send)."""
     if new_status not in VALID_STATUSES:
         return False
     with _queue_lock:
         rows = _read_queue_unlocked()
         target = next((r for r in rows if r.get("followup_id") == followup_id), None)
-        if target is None or target.get("status") != "approved":
+        if target is None or target.get("status") not in expected_statuses:
             return False
         target["status"] = new_status
         target["reason"] = str(reason or "")
@@ -597,10 +600,16 @@ def chat_has_opt_out(chat: Dict[str, Any]) -> bool:
 
 
 def contact_has_opted_out(contact_ref: str) -> bool:
-    """Return True if any saved chat or queue entry for contact_ref opted out."""
+    """Return True if any saved chat, queue entry, or do-not-contact hash opted out."""
     clean_ref = str(contact_ref or "").strip()
     if not clean_ref:
         return False
+    try:
+        import customer_memory
+        if customer_memory.is_do_not_contact(clean_ref):
+            return True
+    except Exception:
+        pass
     try:
         for ch in chat_log.load_chats():
             if str(ch.get("contact_ref", "")).strip() == clean_ref and chat_has_opt_out(ch):
@@ -611,6 +620,35 @@ def contact_has_opted_out(contact_ref: str) -> bool:
         if str(r.get("contact_ref", "")).strip() == clean_ref and r.get("reason") == "customer_opted_out":
             return True
     return False
+
+
+def forget_contact_followups(
+    contact_ref: str,
+    uid_hash: str,
+    now: Optional[datetime] = None,
+) -> int:
+    """Erase pending follow-up text for a forgotten customer and log one text-free line."""
+    clean_ref = str(contact_ref or "").strip()
+    short_id = f"DNC-{str(uid_hash)[:8].upper()}"
+    wiped = 0
+    with _queue_lock:
+        rows = _read_queue_unlocked()
+        changed = False
+        for row in rows:
+            if str(row.get("contact_ref", "")).strip() != clean_ref:
+                continue
+            if row.get("status") in ("pending_approval", "approved", "approved_manual", "sending"):
+                row["status"] = "cancelled"
+                row["reason"] = "forgotten_by_customer"
+            row["draft"] = ""
+            row["final_text"] = ""
+            row["customer_name"] = ""
+            wiped += 1
+            changed = True
+        if changed:
+            _write_queue_unlocked(rows)
+        _append_log_unlocked(short_id, "forgotten", "customer", "forget_me", now=now)
+    return wiped
 
 
 def mark_slack_opt_out(contact_ref: str, now: Optional[datetime] = None) -> int:
@@ -653,8 +691,9 @@ def record_send_failure(
     with _queue_lock:
         rows = _read_queue_unlocked()
         target = next((r for r in rows if r.get("followup_id") == followup_id), None)
-        if target is None or target.get("status") != "approved":
+        if target is None or target.get("status") not in ("approved", "sending"):
             return (target.get("status", "") if target else ""), 0
+        target["status"] = "approved"
 
         prior_retries = 0
         if FOLLOWUP_LOG_CSV.exists():
