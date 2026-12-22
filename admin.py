@@ -46,7 +46,14 @@ from agent import (
     load_slots,
     make_property_name,
 )
-from chat_log import load_chats
+from chat_log import chat_areas, load_chats
+from followups import (
+    approve_followup,
+    get_chat_by_id,
+    load_visible_followups,
+    reject_followup,
+)
+import guards
 
 load_dotenv(BASE_DIR / ".env")
 
@@ -268,6 +275,7 @@ st.markdown(
     .tag-unread { background: #0F2A4A; color: #F7F4EE; }
     .tag-err { background: #FDECEC; color: #B4443A; border: 1px solid #F3C9C6; }
     .tag-ok { background: #EBF5F0; color: #2E7D5B; border: 1px solid #CDE7DB; }
+    .tag-gen { background: #F1F4F8; color: #475569; border: 1px solid #CBD5E1; }
     .chat-head { border: 1px solid #E3E7ED; border-top: 3px solid #B08D57; border-radius: 12px; padding: 12px 16px; background: #FFFFFF; margin-bottom: 12px; }
     .chat-head-title { font-family: 'Cormorant Garamond', Georgia, serif; font-size: 1.45rem; font-weight: 700; color: #0F2A4A; }
     .msg-row { display: flex; gap: 10px; margin: 12px 0; align-items: flex-end; }
@@ -447,17 +455,67 @@ def rich_text(text: str) -> str:
     return t.replace("\n", "<br>")
 
 
-def open_chat(agent_name: str, chat_id: str) -> None:
-    """Button callback: select a chat (it is marked as read when it is drawn)."""
-    st.session_state.sel_chat = chat_id
+def _load_property_areas_map() -> Dict[str, str]:
+    try:
+        return {
+            str(p["property_id"]).strip(): str(p["area"]).strip()
+            for p in load_properties()
+            if str(p.get("property_id", "")).strip() and str(p.get("area", "")).strip()
+        }
+    except Exception:
+        return {}
 
 
-def render_chat_card(chat: Dict[str, Any], state: str, selected: bool) -> str:
+def _agent_areas_text(agent_name: str) -> str:
+    try:
+        for a in load_agents():
+            if a.get("agent_name", "").strip() == agent_name:
+                return str(a.get("areas", ""))
+    except Exception:
+        pass
+    return ""
+
+
+def load_visible_chats(
+    areas_text: str,
+    chats: Optional[List[Dict[str, Any]]] = None,
+    prop_area_by_id: Optional[Dict[str, str]] = None,
+) -> List[Dict[str, Any]]:
+    """Single source of truth for chats visible to an agent covering areas_text."""
+    all_chats = load_chats() if chats is None else chats
+    if prop_area_by_id is None:
+        prop_area_by_id = _load_property_areas_map()
+    visible: List[Dict[str, Any]] = []
+    for c in all_chats:
+        c_areas = chat_areas(c, prop_area_by_id)
+        if not c_areas or any(covers(areas_text, a) for a in c_areas):
+            visible.append(c)
+    return visible
+
+
+def open_chat(agent_name: str, chat_id: str, areas_text: Optional[str] = None) -> None:
+    """Button callback: select a chat only if it is in this agent's visible list."""
+    allowed_areas = _agent_areas_text(agent_name) if areas_text is None else areas_text
+    allowed_ids = {c.get("chat_id", "") for c in load_visible_chats(allowed_areas)}
+    if chat_id in allowed_ids:
+        st.session_state.sel_chat = chat_id
+    else:
+        st.session_state.pop("sel_chat", None)
+
+
+def render_chat_card(
+    chat: Dict[str, Any],
+    state: str,
+    selected: bool,
+    is_general: bool = False,
+) -> str:
     tags = ""
     if state == "new":
         tags += '<span class="tag tag-new">New chat</span>'
     elif state == "unread":
         tags += '<span class="tag tag-unread">New messages</span>'
+    if is_general:
+        tags += '<span class="tag tag-gen">General</span>'
     if any(a.get("kind") == "booked" and a.get("ok") == "yes" for a in chat.get("actions", [])):
         tags += '<span class="tag tag-ok">Booked</span>'
     if chat.get("had_error"):
@@ -528,15 +586,20 @@ def render_transcript(chat: Dict[str, Any]) -> None:
 
 
 @st.fragment(run_every=CHAT_REFRESH_SECONDS)
-def render_conversations(agent_name: str) -> None:
+def render_conversations(agent_name: str, areas_text: Optional[str] = None) -> None:
     """Whole Conversations tab. Only this block re-runs every few seconds, so new chats appear by themselves."""
-    chats = load_chats()
+    allowed_areas = _agent_areas_text(agent_name) if areas_text is None else areas_text
+    prop_area_by_id = _load_property_areas_map()
+    chats = load_visible_chats(allowed_areas, prop_area_by_id=prop_area_by_id)
     by_id = {c.get("chat_id", ""): c for c in chats}
     seen = load_chat_seen(agent_name)
 
-    # The chat that is open right now counts as read, even if new messages arrive while it is open
+    # Only a visible chat can be open or marked as seen
     sel = st.session_state.get("sel_chat")
-    if sel in by_id and seen.get(sel) != int(by_id[sel].get("message_count", 0)):
+    if sel not in by_id:
+        st.session_state.pop("sel_chat", None)
+        sel = None
+    elif seen.get(sel) != int(by_id[sel].get("message_count", 0)):
         seen[sel] = int(by_id[sel].get("message_count", 0))
         save_chat_seen(agent_name, seen)
     states = {c.get("chat_id", ""): chat_state(c, seen) for c in chats}
@@ -570,10 +633,11 @@ def render_conversations(agent_name: str) -> None:
                 empty_box("No chats here yet. When a customer starts a chat in the customer app it will show up.")
             for c in shown:
                 cid = c.get("chat_id", "")
-                st.markdown(render_chat_card(c, states[cid], cid == sel), unsafe_allow_html=True)
+                is_gen = not chat_areas(c, prop_area_by_id)
+                st.markdown(render_chat_card(c, states[cid], cid == sel, is_general=is_gen), unsafe_allow_html=True)
                 st.button(
                     "Open chat", key=f"open_{cid}", use_container_width=True,
-                    on_click=open_chat, args=(agent_name, cid),
+                    on_click=open_chat, args=(agent_name, cid, allowed_areas),
                 )
 
     with right:
@@ -582,6 +646,102 @@ def render_conversations(agent_name: str) -> None:
                 render_transcript(by_id[sel])
             else:
                 empty_box("Pick a conversation on the left to read it.")
+
+
+def open_followup(agent_name: str, followup_id: str, areas_text: Optional[str] = None) -> None:
+    """Select a follow-up item only if it is in this agent's area-filtered list."""
+    allowed_areas = _agent_areas_text(agent_name) if areas_text is None else areas_text
+    allowed_ids = {r.get("followup_id", "") for r in load_visible_followups(allowed_areas)}
+    if followup_id in allowed_ids:
+        st.session_state.sel_followup = followup_id
+    else:
+        st.session_state.pop("sel_followup", None)
+
+
+def render_followups(agent_name: str, areas_text: Optional[str] = None) -> None:
+    """Follow-ups tab: area-filtered human approval queue and manual send list."""
+    allowed_areas = _agent_areas_text(agent_name) if areas_text is None else areas_text
+    visible = load_visible_followups(allowed_areas)
+    by_id = {r.get("followup_id", ""): r for r in visible}
+
+    sel_fu = st.session_state.get("sel_followup")
+    if sel_fu not in by_id:
+        st.session_state.pop("sel_followup", None)
+
+    pending = [r for r in visible if r.get("status") == "pending_approval"]
+    manual_ready = [r for r in visible if r.get("status") == "approved_manual"]
+
+    st.markdown(
+        '<div class="section-note">Customers who went silent after seeing properties in your areas. '
+        'Review or edit the draft before approving it.</div>',
+        unsafe_allow_html=True,
+    )
+
+    if not pending and not manual_ready:
+        empty_box("No follow-ups pending approval or waiting to be sent manually in your areas.")
+        return
+
+    for item in pending:
+        fid = item.get("followup_id", "")
+        cname = item.get("customer_name") or "Guest"
+        areas_lbl = item.get("areas", "")
+        channel = item.get("channel") or "web"
+        with st.container(border=True):
+            st.markdown(
+                f'<div class="booking-top">'
+                f'<span class="booking-name">{esc(cname)}</span>'
+                f'<span class="booking-prop">{esc(fid)} &middot; {esc(channel)}</span></div>'
+                f'<div class="booking-meta">Areas: {esc(areas_lbl)} &middot; Drafted {esc(short_time(item.get("created_at", "")))}</div>',
+                unsafe_allow_html=True,
+            )
+            chat = get_chat_by_id(item.get("chat_id", ""))
+            last_msgs = (chat.get("messages") or [])[-3:] if chat else []
+            if last_msgs:
+                snippets = "".join(
+                    f'<div class="trace-line"><b>{"Customer" if m.get("role") == "user" else "Assistant"}:</b> '
+                    f'{esc(guards.redact(m.get("content", "")))}</div>'
+                    for m in last_msgs
+                )
+                st.markdown(f'<div class="trace"><b>Where they left off</b>{snippets}</div>', unsafe_allow_html=True)
+
+            edited = st.text_area(
+                "Follow-up draft",
+                value=item.get("draft", ""),
+                key=f"fu_draft_{fid}",
+                label_visibility="collapsed",
+            )
+            b1, b2, _ = st.columns([1.4, 1.1, 3.5])
+            with b1:
+                if st.button("Approve & send", key=f"fu_app_{fid}", type="primary", use_container_width=True):
+                    ok, msg = approve_followup(fid, edited, agent_name, areas_text=allowed_areas)
+                    if not ok:
+                        st.error(msg)
+                    else:
+                        st.rerun()
+            with b2:
+                if st.button("Reject", key=f"fu_rej_{fid}", use_container_width=True):
+                    ok, msg = reject_followup(fid, agent_name, areas_text=allowed_areas)
+                    if not ok:
+                        st.error(msg)
+                    else:
+                        st.rerun()
+
+    if manual_ready:
+        st.markdown("#### Ready to send manually")
+        for item in manual_ready:
+            fid = item.get("followup_id", "")
+            cname = item.get("customer_name") or "Guest"
+            text_out = item.get("final_text") or item.get("draft") or ""
+            st.markdown(
+                '<div class="booking-card">'
+                '<div class="booking-top">'
+                f'<span class="booking-name">{esc(cname)}</span>'
+                f'<span class="tag tag-ok">Ready to send manually</span></div>'
+                f'<div class="booking-meta">{esc(fid)} &middot; {esc(item.get("areas", ""))} &middot; {esc(item.get("channel") or "web")}</div>'
+                f'<div style="margin-top:8px;font-size:0.9rem;color:#1B2430;">{esc(text_out)}</div>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
 
 
 # ==============================================================================
@@ -622,6 +782,8 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
                 st.error(f"No password is set for {name} yet. Add {env_key(name)} to the .env file.")
             elif hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
                 st.session_state.admin_agent = name
+                st.session_state.pop("sel_chat", None)
+                st.session_state.pop("sel_followup", None)
                 st.session_state.fail_count = 0
                 st.rerun()
             else:
@@ -681,9 +843,13 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
     last_seen = seen.get(agent_name, "")
     unread = [e for e in events if e.get("logged_at", "") > last_seen]
 
-    # Customer chats nobody has opened yet (or that got new messages since)
+    # Customer chats visible to this agent that have not been opened or got new messages
     chat_seen = load_chat_seen(agent_name)
-    new_chats = sum(1 for c in load_chats() if chat_state(c, chat_seen) != "read")
+    visible_chats = load_visible_chats(me["areas"])
+    new_chats = sum(1 for c in visible_chats if chat_state(c, chat_seen) != "read")
+
+    visible_followups = load_visible_followups(me["areas"])
+    pending_followups = sum(1 for r in visible_followups if r.get("status") == "pending_approval")
 
     # ---------- Hero with bell ----------
     logo = f'<div class="hero-logo-wrap"><img src="{LOGO_URI}"></div>' if LOGO_URI else ""
@@ -749,13 +915,18 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 
     notif_label = f"Notifications ({len(unread)})" if unread else "Notifications"
     chat_label = f"Conversations ({new_chats} new)" if new_chats else "Conversations"
-    tab_book, tab_chats, tab_slots, tab_week, tab_props, tab_notif = st.tabs(
-        ["Upcoming bookings", chat_label, "Slots", "Weekly schedule", f"My properties ({len(my_props)})", notif_label]
+    fu_label = f"Follow-ups ({pending_followups})"
+    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_notif = st.tabs(
+        ["Upcoming bookings", chat_label, fu_label, "Slots", "Weekly schedule", f"My properties ({len(my_props)})", notif_label]
     )
 
     # ---------- Tab: customer conversations ----------
     with tab_chats:
-        render_conversations(agent_name)
+        render_conversations(agent_name, me["areas"])
+
+    # ---------- Tab: follow-ups ----------
+    with tab_fu:
+        render_followups(agent_name, me["areas"])
 
     # ---------- Tab: upcoming bookings ----------
     with tab_book:
