@@ -1,0 +1,63 @@
+name: Property Desk CI/CD
+
+on:
+  push:
+    branches: [dev, main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    name: Offline Tests & Guards
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Install dependencies
+        run: uv sync --frozen
+
+      - name: Syntax check all Python files
+        run: |
+          uv run python -c "
+          import ast, pathlib
+          for p in sorted(pathlib.Path('.').glob('*.py')):
+              ast.parse(p.read_text(encoding='utf-8'))
+          print('AST_OK')
+          "
+
+      - name: Run offline test suites
+        run: |
+          TMP_STATE=$(mktemp -d)
+          export DURABLE_STATE_DIR="$TMP_STATE"
+          export RAG_NO_EMBEDDINGS=1
+          uv run python test_deploy_ready.py
+          uv run python test_ux_confirm_resume.py
+          uv run python test_durable.py
+          uv run python test_memory.py
+          uv run python test_followups.py
+          uv run python test_schedule_sync.py
+          uv run python test_chat_areas.py
+          uv run python test_rag.py
+          uv run python test_rag_hybrid.py
+          uv run python test_retry.py
+          uv run python guard_lab.py --all
+          uv run python test_desk_server.py
+          rm -rf "$TMP_STATE"
+
+  deploy:
+    name: Deploy to AWS EC2
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Run update_desk.sh over SSH
+        uses: appleboy/ssh-action@v1
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: bash ~/update_desk.sh
