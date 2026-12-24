@@ -40,7 +40,7 @@ import guards
 HISTORY_TTL_SECONDS = 48 * 3600
 EVENT_CLAIM_TTL_SECONDS = 7 * 86400
 
-DESK_SERVER_URL = "http://127.0.0.1:8765/mcp"
+DESK_SERVER_URL = os.getenv("DESK_SERVER_URL", "http://127.0.0.1:8765/mcp")
 GEMINI_MODEL = "gemini-3.1-flash-lite"
 MAX_MESSAGE_CHARS = 1000
 MAX_TOOL_TURNS = 5
@@ -1162,12 +1162,13 @@ def main() -> None:
     slack_app_token = os.getenv("SLACK_APP_TOKEN") or ""
     gemini_api_key = os.getenv("GEMINI_API_KEY") or ""
     desk_token = os.getenv("DESK_SERVER_TOKEN") or ""
+    desk_url = os.getenv("DESK_SERVER_URL") or DESK_SERVER_URL
 
     try:
-        declarations = asyncio.run(_fetch_mcp_tools_async(DESK_SERVER_URL, desk_token))
+        declarations = asyncio.run(_fetch_mcp_tools_async(desk_url, desk_token))
     except DeskServerUnavailableError:
         print(
-            f"Error: Could not load tools from Desk Server at {DESK_SERVER_URL}. "
+            f"Error: Could not load tools from Desk Server at {desk_url}. "
             "Make sure Desk Server is running ('uv run python desk_server.py --http') "
             "and DESK_SERVER_TOKEN in .env matches.",
             file=sys.stderr,
@@ -1182,7 +1183,7 @@ def main() -> None:
         gemini_client=gemini_client,
         gemini_tools=gemini_tools,
         desk_token=desk_token,
-        desk_url=DESK_SERVER_URL,
+        desk_url=desk_url,
     )
 
     slack_app = _build_slack_app(slack_bot_token, desk_bot)

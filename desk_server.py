@@ -559,14 +559,26 @@ def _wrap_for_door(fn: Any, tool_name: str, surface: str) -> Any:
     return wrapper
 
 
+def _get_http_host_port() -> tuple[str, int]:
+    """Return HTTP bind host and port from DESK_HOST/DESK_PORT with safe local defaults."""
+    host = (os.getenv("DESK_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+    raw_port = (os.getenv("DESK_PORT") or "8765").strip()
+    try:
+        port = int(raw_port)
+    except ValueError:
+        port = 8765
+    return host, port
+
+
 def create_server(include_staff_tools: bool) -> FastMCP:
     """Create a FastMCP instance with customer tools and optional staff-only tools."""
+    host, port = _get_http_host_port()
     init_params = inspect.signature(FastMCP.__init__).parameters
     kwargs: Dict[str, Any] = {"name": "Desk Server"}
     if "host" in init_params:
-        kwargs["host"] = "127.0.0.1"
+        kwargs["host"] = host
     if "port" in init_params:
-        kwargs["port"] = 8765
+        kwargs["port"] = port
     if "streamable_http_path" in init_params:
         kwargs["streamable_http_path"] = "/mcp"
 
@@ -676,12 +688,13 @@ class BearerAuthMiddleware:
 
 def _build_http_app(server: FastMCP, token: str) -> Any:
     """Build the StreamableHTTP Starlette app wrapped in Bearer token auth."""
+    host, _ = _get_http_host_port()
     app_sig = inspect.signature(server.streamable_http_app).parameters
     app_kwargs: Dict[str, Any] = {}
     if "streamable_http_path" in app_sig:
         app_kwargs["streamable_http_path"] = "/mcp"
     if "host" in app_sig:
-        app_kwargs["host"] = "127.0.0.1"
+        app_kwargs["host"] = host
 
     starlette_app = server.streamable_http_app(**app_kwargs)
     return BearerAuthMiddleware(starlette_app, expected_token=token)
@@ -721,9 +734,10 @@ def _run_customer_door() -> None:
         )
         sys.exit(1)
 
+    host, port = _get_http_host_port()
     server = create_server(include_staff_tools=False)
     protected_app = _build_http_app(server, token=token)
-    uvicorn.run(protected_app, host="127.0.0.1", port=8765, log_level="warning")
+    uvicorn.run(protected_app, host=host, port=port, log_level="warning")
 
 
 def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
