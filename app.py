@@ -17,7 +17,9 @@ After the chat starts, the normal bottom chat input is used.
 """
 
 import base64
+import hashlib
 import html as html_lib
+import json
 import os
 import re
 import time
@@ -43,7 +45,8 @@ from agent import (
     load_properties,
     load_slots,
 )
-from chat_log import new_chat_id, save_chat
+from chat_log import load_chat, new_chat_id, save_chat
+import durable
 import guards
 from brain import (
     agent_tools,
@@ -817,6 +820,62 @@ st.markdown(
     .confirm-label { width: 90px; color: #6B7685 !important; font-weight: 600; flex-shrink: 0; }
     .confirm-value { color: #1B2430 !important; font-weight: 500; }
     .confirm-foot { margin-top: 8px; color: #2E7D5B !important; font-size: 0.85rem; font-weight: 600; }
+    .confirm-card-resched {
+        border-color: #C7D7EA !important;
+        border-left: 4px solid #1D4ED8 !important;
+        box-shadow: 0 4px 16px rgba(29, 78, 216, 0.08) !important;
+    }
+    .confirm-card-resched .confirm-check { background: #1D4ED8 !important; }
+    .confirm-card-resched .confirm-foot { color: #1D4ED8 !important; }
+    .confirm-card-cancel {
+        border-color: #F3C9C6 !important;
+        border-left: 4px solid #B4443A !important;
+        box-shadow: 0 4px 16px rgba(180, 68, 58, 0.08) !important;
+    }
+    .confirm-card-cancel .confirm-check { background: #B4443A !important; }
+    .confirm-card-cancel .confirm-foot { color: #B4443A !important; }
+    /* ---------- Pending customer confirmation card (sample layout) ---------- */
+    .pending-card {
+        background: #FFFFFF;
+        border: 1px solid #E3E7ED;
+        border-left: 4px solid #0F514C;
+        border-radius: 12px;
+        padding: 16px 20px;
+        margin: 8px 0 12px 0;
+        box-shadow: 0 4px 14px rgba(15, 42, 74, 0.06);
+    }
+    .pending-card-resched { border-left-color: #1D4ED8 !important; }
+    .pending-card-cancel { border-left-color: #B4443A !important; }
+    .pending-top {
+        display: flex; align-items: center; justify-content: space-between;
+        gap: 12px; margin-bottom: 12px;
+    }
+    .pending-title {
+        font-family: 'Cormorant Garamond', Georgia, serif;
+        font-size: 1.38rem; font-weight: 700; color: #0F514C !important;
+    }
+    .pending-card-resched .pending-title { color: #1D4ED8 !important; }
+    .pending-card-cancel .pending-title { color: #B4443A !important; }
+    .pending-pill {
+        background: #F6D5B8; color: #7C2D12 !important;
+        font-size: 0.72rem; font-weight: 700; letter-spacing: 0.04em;
+        padding: 3px 10px; border-radius: 6px; text-transform: uppercase;
+    }
+    .pending-pill-processing {
+        background: #DBEAFE; color: #1E40AF !important;
+    }
+    .pending-status {
+        margin-top: 10px; padding: 8px 12px; border-radius: 8px;
+        background: #F8FAFC; border: 1px solid #E2E8F0;
+        color: #0F2A4A !important; font-size: 0.88rem; font-weight: 600;
+    }
+    .pending-row {
+        display: flex; justify-content: space-between; align-items: center;
+        gap: 16px; padding: 6px 0; font-size: 0.92rem;
+    }
+    .pending-label { color: #6B7685 !important; font-weight: 500; }
+    .pending-val { color: #1B2430 !important; font-weight: 700; text-align: right; }
+    .pending-divider { border-top: 1px solid #E5E7EB; margin: 10px 0 8px 0; }
     /* ---------- confirm-card spacing fix: card bubble ke kinare se na chipke ---------- */
     .confirm-card {
         display: flow-root;
@@ -938,6 +997,199 @@ def get_free_slots_data(date_str: Optional[str] = None) -> List[Dict[str, str]]:
 # Session State Initialization
 # ==============================================================================
 
+def _rebuild_messages_and_contents(saved_chat: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[types.Content]]:
+    """Reconstruct UI messages and Gemini Content turns from a saved chat_logs JSON."""
+    ui_msgs: List[Dict[str, Any]] = []
+    contents: List[types.Content] = []
+    for m in saved_chat.get("messages") or []:
+        role = "user" if m.get("role") == "user" else "assistant"
+        text = str(m.get("content", ""))
+        rebuilt_tools = []
+        for t in (m.get("tools") or []):
+            t_status = str(t.get("status", ""))
+            t_summary = str(t.get("summary", ""))
+            rebuilt_tools.append({
+                "name": t.get("name", ""),
+                "args": t.get("args") or {},
+                "summary": t_summary,
+                "result": {"status": t_status, "message": t_summary},
+            })
+        ui_msgs.append({
+            "role": role,
+            "content": text,
+            "error": bool(m.get("error")),
+            "tools": rebuilt_tools,
+        })
+        if text and not bool(m.get("error")):
+            g_role = "user" if role == "user" else "model"
+            contents.append(types.Content(role=g_role, parts=[types.Part.from_text(text=guards.redact(text))]))
+    while contents and contents[0].role != "user":
+        contents.pop(0)
+    return ui_msgs, contents
+
+
+def _stable_action_key(chat_id: str, name: str, args: Dict[str, Any]) -> str:
+    """Deterministic fallback action key for checkpoints missing an explicit action_key."""
+    blob = json.dumps(
+        {"chat_id": str(chat_id or ""), "name": str(name or ""), "args": dict(args or {})},
+        sort_keys=True,
+        ensure_ascii=True,
+    )
+    digest = hashlib.sha256(blob.encode("utf-8")).hexdigest()[:12]
+    return f"act-{digest}"
+
+
+def _serialize_pending_checkpoint(
+    status: str,
+    act: Dict[str, Any],
+    function_calls: Optional[List[Any]] = None,
+    tool_result: Optional[Dict[str, Any]] = None,
+    model_content: Any = None,
+) -> Dict[str, Any]:
+    """Convert pending confirmation state into a JSON-serializable checkpoint dict."""
+    serialized_other: List[Dict[str, Any]] = []
+    for p in act.get("other_parts") or []:
+        if isinstance(p, dict) and p.get("name"):
+            serialized_other.append({"name": str(p["name"]), "response": dict(p.get("response") or {})})
+        else:
+            fr = getattr(p, "function_response", None)
+            if fr is not None and getattr(fr, "name", None):
+                serialized_other.append({"name": str(fr.name), "response": dict(fr.response or {})})
+
+    if function_calls is not None:
+        serialized_fc = [
+            {"name": str(fc.name), "args": dict(getattr(fc, "args", None) or {})}
+            for fc in function_calls
+            if getattr(fc, "name", None)
+        ]
+    else:
+        serialized_fc = [
+            {"name": str(fc["name"]), "args": dict(fc.get("args") or {})}
+            for fc in (act.get("pending_fc") or [])
+            if isinstance(fc, dict) and fc.get("name")
+        ]
+
+    dumped_model_content = None
+    if model_content is not None and hasattr(model_content, "model_dump"):
+        try:
+            dumped_model_content = model_content.model_dump(mode="json", exclude_none=True)
+        except Exception:
+            dumped_model_content = None
+    elif isinstance(act.get("model_content"), dict):
+        dumped_model_content = act.get("model_content")
+
+    return {
+        "status": str(status),
+        "pending_action": {
+            "action_key": str(act.get("action_key") or "").strip(),
+            "name": str(act.get("name", "")),
+            "args": dict(act.get("args") or {}),
+            "summary": str(act.get("summary", "")),
+            "prior_recorded": list(act.get("prior_recorded") or []),
+            "other_parts": serialized_other,
+            "pending_fc": serialized_fc,
+            "model_content": dumped_model_content,
+        },
+        "tool_result": dict(tool_result) if isinstance(tool_result, dict) else None,
+        "updated_at": time.time(),
+    }
+
+
+def _deserialize_pending_action(
+    checkpoint: Dict[str, Any],
+    chat_id: str = "",
+) -> Tuple[Optional[Dict[str, Any]], Optional[types.Content], Optional[Dict[str, Any]]]:
+    """Rebuild pending_action (including stable action_key), Content, and saved tool_result."""
+    if not isinstance(checkpoint, dict):
+        return None, None, None
+    pa = checkpoint.get("pending_action")
+    if not isinstance(pa, dict) or not pa.get("name"):
+        return None, None, None
+
+    other_parts: List[types.Part] = []
+    for item in pa.get("other_parts") or []:
+        if isinstance(item, dict) and item.get("name"):
+            other_parts.append(
+                types.Part.from_function_response(
+                    name=str(item["name"]),
+                    response=dict(item.get("response") or {}),
+                )
+            )
+
+    fc_list = [
+        {"name": str(fc["name"]), "args": dict(fc.get("args") or {})}
+        for fc in (pa.get("pending_fc") or [])
+        if isinstance(fc, dict) and fc.get("name")
+    ]
+    raw_mc = pa.get("model_content")
+    fc_content: Optional[types.Content] = None
+    if isinstance(raw_mc, dict):
+        try:
+            fc_content = types.Content.model_validate(raw_mc)
+        except Exception:
+            fc_content = None
+    # Never synthesize an unsigned function_call if original model_content was absent:
+    # Gemini 3 rejects synthetic functionCall parts without thought_signature.
+
+    action_key = str(pa.get("action_key") or "").strip() or _stable_action_key(
+        chat_id, str(pa["name"]), dict(pa.get("args") or {})
+    )
+    restored_act: Dict[str, Any] = {
+        "action_key": action_key,
+        "name": str(pa["name"]),
+        "args": dict(pa.get("args") or {}),
+        "summary": str(pa.get("summary", "")),
+        "other_parts": other_parts,
+        "prior_recorded": list(pa.get("prior_recorded") or []),
+        "pending_fc": fc_list,
+        "model_content": raw_mc if isinstance(raw_mc, dict) else None,
+    }
+    res = checkpoint.get("tool_result")
+    return restored_act, fc_content, (dict(res) if isinstance(res, dict) else None)
+
+
+def _execute_ui_action_once(
+    act: Dict[str, Any],
+    submitting_mode: str,
+    uid: str,
+    check_identity_fn: Any,
+    log_event_fn: Any,
+    tool_lookup_fn: Any,
+    chat_id: str = "",
+) -> Dict[str, Any]:
+    """Execute Confirm or Cancel at most once per pending action via durable.run_once."""
+    t_name = str(act.get("name", ""))
+    t_args = dict(act.get("args") or {})
+    action_key = str(act.get("action_key") or "").strip() or _stable_action_key(
+        chat_id, t_name, t_args
+    )
+
+    def _run_once_inner() -> Dict[str, Any]:
+        if submitting_mode == "confirm":
+            ok_id, id_reply = check_identity_fn(uid, t_name, t_args)
+            if not ok_id:
+                log_event_fn("streamlit", uid, "identity_check", "blocked", t_name)
+                raw: Dict[str, Any] = {"status": "error", "message": id_reply}
+            else:
+                tool_fn = tool_lookup_fn(t_name)
+                raw = tool_fn(**t_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+        else:
+            raw = {
+                "status": "cancelled",
+                "message": "Customer cancelled this request before confirmation. No records were modified.",
+            }
+        # Wrap both completed Confirm ("success") and Cancel ("cancelled") so durable.run_once
+        # caches either decision for this pending card without caching transient errors.
+        if isinstance(raw, dict) and raw.get("status") in ("success", "cancelled"):
+            return {"status": "success", "payload": raw}
+        return raw if isinstance(raw, dict) else {"status": "error", "message": str(raw)}
+
+    wrapped = durable.run_once(f"ui:{action_key}", _run_once_inner, ttl_seconds=3600)
+    if isinstance(wrapped, dict) and isinstance(wrapped.get("payload"), dict):
+        return dict(wrapped["payload"])
+    return dict(wrapped) if isinstance(wrapped, dict) else {"status": "error", "message": str(wrapped)}
+
+
 if "messages" not in st.session_state:
     st.session_state.messages = []
 
@@ -947,6 +1199,15 @@ if "gemini_contents" not in st.session_state:
 if "pending_action" not in st.session_state:
     st.session_state.pending_action = None
 
+if "pending_submitting" not in st.session_state:
+    st.session_state.pending_submitting = None
+
+if "pending_checkpoint" not in st.session_state:
+    st.session_state.pending_checkpoint = None
+
+if "pending_resume_checkpoint" not in st.session_state:
+    st.session_state.pending_resume_checkpoint = None
+
 if "guard_user_id" not in st.session_state:
     st.session_state.guard_user_id = str(uuid.uuid4())
 
@@ -955,15 +1216,67 @@ if "chat_id" not in st.session_state:
     st.session_state.chat_id = None
     st.session_state.chat_started_at = ""
 
+if "session_bootstrapped" not in st.session_state:
+    st.session_state.session_bootstrapped = True
+    try:
+        qp_chat = str(st.query_params.get("chat", "") or "").strip()
+    except Exception:
+        qp_chat = ""
+    if qp_chat:
+        saved_chat = load_chat(qp_chat)
+        if saved_chat:
+            restored_msgs, restored_contents = _rebuild_messages_and_contents(saved_chat)
+            st.session_state.chat_id = qp_chat
+            st.session_state.chat_started_at = str(saved_chat.get("started_at", ""))
+            st.session_state.messages = restored_msgs
+            st.session_state.gemini_contents = restored_contents
+            web_meta = durable.load_web_session(qp_chat)
+            if web_meta:
+                if web_meta.get("guard_user_id"):
+                    st.session_state.guard_user_id = str(web_meta["guard_user_id"])
+                if web_meta.get("chat_started_at"):
+                    st.session_state.chat_started_at = str(web_meta["chat_started_at"])
+                cp = web_meta.get("pending_checkpoint")
+                if isinstance(cp, dict):
+                    cp_status = cp.get("status")
+                    if cp_status == "waiting_confirm":
+                        restored_act, fc_content, _ = _deserialize_pending_action(cp, chat_id=qp_chat)
+                        if restored_act:
+                            st.session_state.pending_action = restored_act
+                            st.session_state.pending_checkpoint = cp
+                            if fc_content is not None:
+                                if (
+                                    st.session_state.gemini_contents
+                                    and getattr(st.session_state.gemini_contents[-1], "role", None) == "model"
+                                ):
+                                    st.session_state.gemini_contents.pop()
+                                st.session_state.gemini_contents.append(fc_content)
+                    elif cp_status == "tool_done" and isinstance(cp.get("tool_result"), dict):
+                        st.session_state.pending_resume_checkpoint = cp
+                        st.session_state.pending_checkpoint = cp
+
 
 def persist_chat() -> None:
-    """Save this chat to chat_logs/ so admin.py can show it. Safe: never raises."""
+    """Save this chat to chat_logs/ and sync web session metadata for restart resume."""
     if st.session_state.chat_id and st.session_state.messages:
         save_chat(st.session_state.chat_id, st.session_state.chat_started_at, st.session_state.messages)
+        try:
+            st.query_params["chat"] = st.session_state.chat_id
+        except Exception:
+            pass
+        try:
+            durable.save_web_session(
+                st.session_state.chat_id,
+                st.session_state.guard_user_id,
+                st.session_state.chat_started_at,
+                [],
+                pending_checkpoint=st.session_state.get("pending_checkpoint"),
+            )
+        except Exception:
+            pass
 
-# Rule 4 (staff approval) band hai: booking/cancel/reschedule seedha hota hai.
-# Wapas on karne ke liye neeche False ko True kar do.
-st.session_state.rule4_enabled = False
+# Customer confirmation before book / cancel / reschedule (Rule 4) is ON.
+st.session_state.rule4_enabled = True
 
 # Text shown in the centered search bar (suggestion buttons fill this)
 if "landing_input" not in st.session_state:
@@ -1045,52 +1358,111 @@ def status_for_tool(name: str, args: Dict[str, Any]) -> str:
 MUTATING_TOOLS = {"book_viewing", "cancel_viewing", "reschedule_viewing"}
 
 
-def render_booking_confirmed(msg: Dict[str, Any]) -> None:
-    """Booking kamyab hone par saaf 'Booking Confirmed' card dikhao (sirf display)."""
+def render_action_card(msg: Dict[str, Any]) -> None:
+    """Render Booking Confirmed, Viewing Rescheduled, or Viewing Cancelled summary cards."""
     try:
-        booked = None
-        for t in msg.get("tools", []):
-            if t.get("name") == "book_viewing" and (t.get("result") or {}).get("status") == "success":
-                booked = t
-        if booked is None:
-            raise ValueError("no successful booking found")
-        args = booked.get("args", {}) or {}
-        res = booked.get("result", {}) or {}
-        prop = res.get("property_details") or {}
+        tools = msg.get("tools", []) or []
+        rendered_any = False
 
-        rows = []
-        if res.get("booking_id"):
-            rows.append(("Booking ID", res.get("booking_id")))
-        rows.extend([
-            ("Name", args.get("customer_name", "")),
-            ("Property", f"Property {args.get('property_id', '')}"),
-        ])
-        if prop:
-            detail = (
-                f"{prop.get('area', '')} - {prop.get('bedrooms', '')} Bed "
-                f"{str(prop.get('type', '')).title()} ({str(prop.get('listing', '')).title()})"
+        for t in tools:
+            name = t.get("name")
+            args = t.get("args", {}) or {}
+            res = t.get("result") or {}
+            if res.get("status") != "success":
+                continue
+
+            if name == "book_viewing":
+                prop = res.get("property_details") or {}
+                bid = res.get("booking_id")
+                if not bid:
+                    m_bid = re.search(r"\b(PT-[A-Z0-9]{6})\b", str(res.get("message", "")))
+                    if m_bid:
+                        bid = m_bid.group(1)
+                rows = []
+                if bid:
+                    rows.append(("Booking ID", bid))
+                rows.extend([
+                    ("Name", args.get("customer_name", "")),
+                    ("Property", f"Property {args.get('property_id', '')}"),
+                ])
+                if prop:
+                    detail = (
+                        f"{prop.get('area', '')} - {prop.get('bedrooms', '')} Bed "
+                        f"{str(prop.get('type', '')).title()} ({str(prop.get('listing', '')).title()})"
+                    )
+                    rows.append(("Details", detail))
+                rows.append(("When", format_viewing_readable(args.get("viewing_time", ""))))
+                agent_name = res.get("agent_name")
+                foot = f"Our agent {agent_name} will contact you." if agent_name else "We look forward to seeing you."
+                card_cls, icon, title = "confirm-card", "&#10003;", "Booking Confirmed"
+            elif name == "reschedule_viewing":
+                prop = res.get("property_details") or {}
+                bid = res.get("booking_id") or args.get("booking_id", "")
+                pid = str(prop.get("property_id") or args.get("property_id") or "").strip()
+                if not pid:
+                    m_pid = re.search(r"Property ID\s+(\S+)", str(res.get("message", "")))
+                    if m_pid:
+                        pid = m_pid.group(1).strip(".,")
+                rows = [
+                    ("Booking ID", bid),
+                    ("Name", args.get("customer_name", "")),
+                ]
+                if pid:
+                    rows.append(("Property", f"Property {pid}"))
+                if prop:
+                    detail = (
+                        f"{prop.get('area', '')} - {prop.get('bedrooms', '')} Bed "
+                        f"{str(prop.get('type', '')).title()} ({str(prop.get('listing', '')).title()})"
+                    )
+                    rows.append(("Details", detail))
+                rows.append(("New Time", format_viewing_readable(args.get("new_time", ""))))
+                agent_name = res.get("agent_name")
+                foot = f"Our agent {agent_name} will contact you." if agent_name else "Your viewing schedule has been updated."
+                card_cls, icon, title = "confirm-card confirm-card-resched", "&#8635;", "Viewing Rescheduled"
+            elif name == "cancel_viewing":
+                bid = res.get("booking_id") or args.get("booking_id", "")
+                pid = str(args.get("property_id") or "").strip()
+                if not pid:
+                    m_pid = re.search(r"Property ID\s+(\S+)", str(res.get("message", "")))
+                    if m_pid:
+                        pid = m_pid.group(1).strip(".,")
+                rows = [
+                    ("Booking ID", bid),
+                    ("Name", args.get("customer_name", "")),
+                ]
+                if pid:
+                    rows.append(("Property", f"Property {pid}"))
+                foot = "Your viewing has been cancelled and the slot is freed."
+                card_cls, icon, title = "confirm-card confirm-card-cancel", "&#10005;", "Viewing Cancelled"
+            else:
+                continue
+
+            rows_html = "".join(
+                f'<div class="confirm-row"><span class="confirm-label">{html_lib.escape(str(k))}</span>'
+                f'<span class="confirm-value">{html_lib.escape(str(v))}</span></div>'
+                for k, v in rows if v
             )
-            rows.append(("Details", detail))
-        rows.append(("When", format_viewing_readable(args.get("viewing_time", ""))))
+            st.markdown(
+                f'<div class="{card_cls}">'
+                f'<div class="confirm-head"><span class="confirm-check">{icon}</span>'
+                f'<span class="confirm-title">{title}</span></div>'
+                f'{rows_html}'
+                f'<div class="confirm-foot">{html_lib.escape(foot)}</div>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+            rendered_any = True
 
-        rows_html = "".join(
-            f'<div class="confirm-row"><span class="confirm-label">{html_lib.escape(str(k))}</span>'
-            f'<span class="confirm-value">{html_lib.escape(str(v))}</span></div>'
-            for k, v in rows
-        )
-        agent_name = res.get("agent_name")
-        foot = f"Our agent {agent_name} will contact you." if agent_name else "We look forward to seeing you."
-        st.markdown(
-            '<div class="confirm-card">'
-            '<div class="confirm-head"><span class="confirm-check">&#10003;</span>'
-            '<span class="confirm-title">Booking Confirmed</span></div>'
-            f'{rows_html}'
-            f'<div class="confirm-foot">{html_lib.escape(foot)}</div>'
-            '</div>',
-            unsafe_allow_html=True,
-        )
+        if not rendered_any and msg.get("booking_success"):
+            st.success(f"Booked: {msg.get('booking_success')}")
     except Exception:
-        st.success(f"Booked: {msg.get('booking_success')}")
+        if msg.get("booking_success"):
+            st.success(f"Booked: {msg.get('booking_success')}")
+
+
+def render_booking_confirmed(msg: Dict[str, Any]) -> None:
+    """Backward-compatible alias delegating to render_action_card."""
+    render_action_card(msg)
 
 
 def describe_pending_action(name: str, args: Dict[str, Any]) -> str:
@@ -1186,13 +1558,25 @@ def run_agent_turn(
             response={"result": tool_res},
         )
         all_parts = other_parts + [mutating_part]
-
-        st.session_state.gemini_contents.append(
-            types.Content(
-                role="tool",
-                parts=all_parts,
-            )
+        has_matching_fc = bool(
+            st.session_state.gemini_contents
+            and getattr(st.session_state.gemini_contents[-1], "role", None) == "model"
+            and any(getattr(p, "function_call", None) is not None for p in (getattr(st.session_state.gemini_contents[-1], "parts", None) or []))
         )
+        if has_matching_fc:
+            st.session_state.gemini_contents.append(
+                types.Content(
+                    role="tool",
+                    parts=all_parts,
+                )
+            )
+        else:
+            st.session_state.gemini_contents.append(
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=f"[Confirmed action {tool_name} result: {tool_res}]")],
+                )
+            )
 
     # Multi-turn resolution loop (up to 5 turns per user message)
     max_turns = 5
@@ -1280,19 +1664,45 @@ def run_agent_turn(
 
                 mut_name = mutating_fc.name
                 mut_args = dict(mutating_fc.args or {})
+                pending_fc_list = [
+                    {"name": fc.name, "args": dict(fc.args or {})}
+                    for fc in function_calls
+                    if getattr(fc, "name", None)
+                ]
 
+                paused_model_content = (
+                    response.candidates[0].content
+                    if (response.candidates and response.candidates[0].content)
+                    else None
+                )
+                dumped_mc = (
+                    paused_model_content.model_dump(mode="json", exclude_none=True)
+                    if (paused_model_content is not None and hasattr(paused_model_content, "model_dump"))
+                    else None
+                )
                 st.session_state.pending_action = {
+                    "action_key": f"act-{uuid.uuid4().hex[:12]}",
                     "name": mut_name,
                     "args": mut_args,
                     "summary": describe_pending_action(mut_name, mut_args),
                     "other_parts": non_mutating_parts,
                     "prior_recorded": turn_tools_recorded,
+                    "pending_fc": pending_fc_list,
+                    "model_content": dumped_mc,
                 }
+                st.session_state.pending_checkpoint = _serialize_pending_checkpoint(
+                    "waiting_confirm",
+                    st.session_state.pending_action,
+                    function_calls=function_calls,
+                    model_content=paused_model_content,
+                )
 
-                action_label = "book this viewing" if "book" in mut_name else "update records"
+                action_label = "book this viewing" if "book" in mut_name else (
+                    "cancel this viewing" if "cancel" in mut_name else "reschedule this viewing"
+                )
                 st.session_state.messages.append({
                     "role": "assistant",
-                    "content": f"I have prepared the schedule to {action_label}. Please review and approve below to confirm the appointment.",
+                    "content": f"Please review the details below and click Confirm to {action_label}.",
                     "tools": turn_tools_recorded,
                     "is_staged": True,
                 })
@@ -1367,6 +1777,7 @@ def run_agent_turn(
                     success_badge = t["result"].get("message")
                     break
 
+            st.session_state.pending_checkpoint = None
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": clean_text,
@@ -1374,6 +1785,37 @@ def run_agent_turn(
                 "booking_success": success_badge,
             })
             break
+
+
+if st.session_state.get("pending_resume_checkpoint"):
+    _cp_resume = st.session_state.pending_resume_checkpoint
+    st.session_state.pending_resume_checkpoint = None
+    _resumed_act, _resumed_fc, _resumed_res = _deserialize_pending_action(
+        _cp_resume, chat_id=str(st.session_state.chat_id or "")
+    )
+    if _resumed_act and isinstance(_resumed_res, dict):
+        if _resumed_fc is not None:
+            if (
+                st.session_state.gemini_contents
+                and getattr(st.session_state.gemini_contents[-1], "role", None) == "model"
+            ):
+                st.session_state.gemini_contents.pop()
+            st.session_state.gemini_contents.append(_resumed_fc)
+        run_agent_turn(
+            user_prompt=None,
+            override_tool_result={
+                "name": _resumed_act["name"],
+                "args": _resumed_act["args"],
+                "result": _resumed_res,
+                "other_parts": _resumed_act.get("other_parts", []),
+                "prior_recorded": _resumed_act.get("prior_recorded", []),
+            },
+        )
+        persist_chat()
+        st.rerun()
+    else:
+        st.session_state.pending_checkpoint = None
+        persist_chat()
 
 
 # ==============================================================================
@@ -1391,12 +1833,24 @@ with st.sidebar:
 
     # New Chat Button (full width navy, ivory text, gold hover)
     if st.button("New Chat", use_container_width=True, type="primary"):
+        if st.session_state.chat_id:
+            try:
+                durable.save_web_checkpoint(st.session_state.chat_id, None)
+            except Exception:
+                pass
         st.session_state.messages = []
         st.session_state.gemini_contents = []
         st.session_state.pending_action = None
+        st.session_state.pending_submitting = None
+        st.session_state.pending_checkpoint = None
+        st.session_state.pending_resume_checkpoint = None
         st.session_state.landing_input = ""
         st.session_state.chat_id = None
         st.session_state.chat_started_at = ""
+        try:
+            st.query_params.pop("chat", None)
+        except Exception:
+            pass
         st.rerun()
 
     # Staff approval before booking (Rule 4) stays always ON: rule4_enabled is initialised to True above.
@@ -1556,7 +2010,7 @@ def describe_tool_for_display(t: Dict[str, Any]) -> Tuple[str, str]:
                 return f"Searched FAQ: {q} → {joined} (faqs.md)", "ok"
             return f"Searched FAQ: {q} → no matching answer", "info"
         if status == "cancelled":
-            return f"{name.replace('_', ' ').capitalize()} → Declined by staff", "info"
+            return f"{name.replace('_', ' ').capitalize()} → Cancelled before confirmation", "info"
     except Exception:
         pass
     return name.replace("_", " ").capitalize() + (f" → {status}" if status else ""), state
@@ -1589,9 +2043,8 @@ for idx, msg in enumerate(st.session_state.messages):
             formatted_content = format_links_markdown(msg.get("content", ""))
             st.markdown(formatted_content)
 
-        # Booking confirmed card
-        if msg.get("booking_success"):
-            render_booking_confirmed(msg)
+        # Summary cards for Booking Confirmed / Viewing Rescheduled / Viewing Cancelled
+        render_action_card(msg)
 
     # "What I checked": friendly line per tool, real tool call underneath (shown BELOW the reply)
     tools = msg.get("tools", [])
@@ -1616,74 +2069,148 @@ for idx, msg in enumerate(st.session_state.messages):
 
 
 # ==============================================================================
-# Staff Approval Prompt (Rule 4: gold top border card with Approve & Decline)
+# Customer Confirmation Card (Book / Cancel / Reschedule — sample layout)
 # ==============================================================================
 
 if st.session_state.pending_action is not None:
     act = st.session_state.pending_action
     t_name = act["name"]
     t_args = act["args"]
-    summary = act["summary"]
 
-    # Make the **bold** markers in the summary show as real bold inside the HTML card
-    summary_html = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html_lib.escape(summary))
+    if t_name == "book_viewing":
+        card_title = "Confirm your booking"
+        confirm_btn_label = "Confirm booking"
+        variant_cls = ""
+        vt = format_viewing_readable(t_args.get("viewing_time", ""))
+        parts = vt.split(" - ", 1)
+        p_rows = [
+            ("Property", f"Property {t_args.get('property_id', '')}"),
+            ("Date", parts[0] if parts else vt),
+        ]
+        if len(parts) > 1:
+            p_rows.append(("Time", parts[1]))
+        p_rows.append(("Customer", t_args.get("customer_name", "")))
+        footer_row = ("Action", "New viewing booking")
+    elif t_name == "reschedule_viewing":
+        card_title = "Confirm your reschedule"
+        confirm_btn_label = "Confirm reschedule"
+        variant_cls = " pending-card-resched"
+        nt = format_viewing_readable(t_args.get("new_time", ""))
+        parts = nt.split(" - ", 1)
+        p_rows = [
+            ("Booking ID", t_args.get("booking_id", "")),
+            ("Customer", t_args.get("customer_name", "")),
+            ("New Date", parts[0] if parts else nt),
+        ]
+        if len(parts) > 1:
+            p_rows.append(("New Time", parts[1]))
+        if t_args.get("different_agent"):
+            p_rows.append(("Agent change", "Requested"))
+        footer_row = ("Action", "Update viewing time")
+    else:
+        card_title = "Confirm your cancellation"
+        confirm_btn_label = "Confirm cancellation"
+        variant_cls = " pending-card-cancel"
+        p_rows = [
+            ("Booking ID", t_args.get("booking_id", "")),
+            ("Customer", t_args.get("customer_name", "")),
+        ]
+        footer_row = ("Action", "Cancel booked viewing")
 
-    with st.container(border=True):
-        st.markdown(
-            f'<div class="approval-marker"></div>'
-            f'<div class="approval-card-title">Staff approval required</div>'
-            f'<div class="approval-card-body">{summary_html}'
-            f'<div class="approval-card-sub">Confirming will record this viewing in <code>viewings.csv</code> '
-            f'and update <code>agent_slots.csv</code>.</div></div>',
-            unsafe_allow_html=True,
+    submitting_mode = st.session_state.get("pending_submitting")
+    is_submitting = submitting_mode in ("confirm", "cancel")
+    wait_msg = ""
+    if submitting_mode == "confirm":
+        wait_msg = {
+            "book_viewing": "Please wait, booking your viewing...",
+            "cancel_viewing": "Please wait, cancelling your booking...",
+            "reschedule_viewing": "Please wait, rescheduling your viewing...",
+        }.get(t_name, "Please wait, processing your request...")
+    elif submitting_mode == "cancel":
+        wait_msg = "Please wait, cancelling your request..."
+
+    pill_text = "PROCESSING" if is_submitting else "PENDING"
+    pill_cls = "pending-pill pending-pill-processing" if is_submitting else "pending-pill"
+    status_html = (
+        f'<div class="pending-status">{html_lib.escape(wait_msg)}</div>'
+        if wait_msg
+        else ""
+    )
+
+    p_rows_html = "".join(
+        f'<div class="pending-row"><span class="pending-label">{html_lib.escape(str(lbl))}</span>'
+        f'<span class="pending-val">{html_lib.escape(str(val))}</span></div>'
+        for lbl, val in p_rows if val
+    )
+    st.markdown(
+        f'<div class="pending-card{variant_cls}">'
+        '<div class="pending-top">'
+        f'<div class="pending-title">{card_title}</div>'
+        f'<span class="{pill_cls}">{pill_text}</span>'
+        '</div>'
+        f'{p_rows_html}'
+        '<div class="pending-divider"></div>'
+        f'<div class="pending-row"><span class="pending-label">{html_lib.escape(footer_row[0])}</span>'
+        f'<span class="pending-val">{html_lib.escape(footer_row[1])}</span></div>'
+        f'{status_html}'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    btn_col1, btn_col2, _ = st.columns([1.6, 1.4, 3])
+    with btn_col1:
+        if st.button(
+            confirm_btn_label,
+            type="primary",
+            use_container_width=True,
+            disabled=is_submitting,
+            key=f"confirm_btn_{t_name}",
+        ):
+            st.session_state.pending_submitting = "confirm"
+            st.rerun()
+
+    with btn_col2:
+        if st.button(
+            "Cancel",
+            type="secondary",
+            use_container_width=True,
+            disabled=is_submitting,
+            key=f"cancel_btn_{t_name}",
+        ):
+            st.session_state.pending_submitting = "cancel"
+            st.rerun()
+
+    if submitting_mode in ("confirm", "cancel"):
+        st.session_state.pending_submitting = None
+        exec_result = _execute_ui_action_once(
+            act,
+            submitting_mode,
+            st.session_state.guard_user_id,
+            guards.check_identity,
+            guards.log_event,
+            tool_map.get,
+            chat_id=str(st.session_state.chat_id or ""),
         )
 
-        btn_col1, btn_col2, _ = st.columns([1.5, 1.5, 3])
-        with btn_col1:
-            if st.button("Approve", type="primary", use_container_width=True):
-                uid = st.session_state.guard_user_id
-                ok_id, id_reply = guards.check_identity(uid, t_name, t_args)
-                if not ok_id:
-                    guards.log_event("streamlit", uid, "identity_check", "blocked", t_name)
-                    result = {"status": "error", "message": id_reply}
-                else:
-                    tool_fn = tool_map.get(t_name)
-                    with st.spinner("Checking availability..."):
-                        result = tool_fn(**t_args) if tool_fn else {"status": "error", "message": "Tool not found"}
-
-                st.session_state.pending_action = None
-                run_agent_turn(
-                    user_prompt=None,
-                    override_tool_result={
-                        "name": t_name,
-                        "args": t_args,
-                        "result": result,
-                        "other_parts": act.get("other_parts", []),
-                        "prior_recorded": act.get("prior_recorded", []),
-                    },
-                )
-                persist_chat()
-                st.rerun()
-
-        with btn_col2:
-            if st.button("Decline", type="secondary", use_container_width=True):
-                st.session_state.pending_action = None
-                cancel_result = {
-                    "status": "cancelled",
-                    "message": "Staff declined this booking request. No records were modified.",
-                }
-                run_agent_turn(
-                    user_prompt=None,
-                    override_tool_result={
-                        "name": t_name,
-                        "args": t_args,
-                        "result": cancel_result,
-                        "other_parts": act.get("other_parts", []),
-                        "prior_recorded": act.get("prior_recorded", []),
-                    },
-                )
-                persist_chat()
-                st.rerun()
+        _cp_done = _serialize_pending_checkpoint("tool_done", act, tool_result=exec_result)
+        st.session_state.pending_checkpoint = _cp_done
+        try:
+            durable.save_web_checkpoint(st.session_state.chat_id, _cp_done)
+        except Exception:
+            pass
+        st.session_state.pending_action = None
+        run_agent_turn(
+            user_prompt=None,
+            override_tool_result={
+                "name": t_name,
+                "args": t_args,
+                "result": exec_result,
+                "other_parts": act.get("other_parts", []),
+                "prior_recorded": act.get("prior_recorded", []),
+            },
+        )
+        persist_chat()
+        st.rerun()
 
 
 # ==============================================================================
@@ -1698,6 +2225,23 @@ if chat_started:
 
 active_prompt = landing_prompt or bottom_input
 if active_prompt:
+    if st.session_state.pending_action is not None or st.session_state.pending_checkpoint is not None:
+        st.session_state.pending_action = None
+        st.session_state.pending_submitting = None
+        st.session_state.pending_checkpoint = None
+        if st.session_state.chat_id:
+            try:
+                durable.save_web_checkpoint(st.session_state.chat_id, None)
+            except Exception:
+                pass
+        if st.session_state.gemini_contents:
+            last_turn = st.session_state.gemini_contents[-1]
+            has_fc = any(
+                getattr(p, "function_call", None) is not None
+                for p in (getattr(last_turn, "parts", None) or [])
+            )
+            if getattr(last_turn, "role", None) == "model" and has_fc:
+                st.session_state.gemini_contents.pop()
     # Step 1: user ka message foran save karo aur screen redraw karo (message turant dikhe)
     st.session_state.messages.append({"role": "user", "content": active_prompt})
     if not st.session_state.chat_id:

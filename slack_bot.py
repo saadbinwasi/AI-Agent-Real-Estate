@@ -55,6 +55,64 @@ ALLOWED_CUSTOMER_TOOLS = {
     "desk_reschedule_viewing",
     "desk_search_faq",
 }
+MUTATING_CUSTOMER_TOOLS = {
+    "desk_book_viewing",
+    "desk_cancel_viewing",
+    "desk_reschedule_viewing",
+}
+_YES_CONFIRM_RE = re.compile(
+    r"^(?:yes|y|yeah|yep|yup|confirm|confirmed|ok|okay|sure|haan|han|hanji|haan\s*ji|ji|theek\s*hai|thik\s*hai|kar\s*do|kardo)[!.?\s]*$",
+    re.IGNORECASE,
+)
+_NO_CONFIRM_RE = re.compile(
+    r"^(?:no|n|nope|nah|cancel|stop|dont|don't|nahi|naheen|nai|mat\s*karo|rehne\s*do|chhor\s*do)[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+
+def _describe_pending_slack_action(tool_name: str, args: Dict[str, Any]) -> str:
+    """Format a plain-text YES/NO confirmation prompt for a mutating Slack tool."""
+    if tool_name == "desk_book_viewing":
+        lines = [
+            "Please confirm your booking:",
+            "Action: Book viewing",
+            f"Property: Property {args.get('property_id', '')}",
+            f"Customer: {args.get('customer_name', '')}",
+            f"Time: {args.get('viewing_time', '')}",
+        ]
+    elif tool_name == "desk_reschedule_viewing":
+        lines = [
+            "Please confirm your reschedule:",
+            "Action: Reschedule viewing",
+            f"Booking ID: {args.get('booking_id', '')}",
+            f"Customer: {args.get('customer_name', '')}",
+            f"New time: {args.get('new_time', '')}",
+        ]
+        if args.get("different_agent"):
+            lines.append("Agent change: Different agent")
+    elif tool_name == "desk_cancel_viewing":
+        lines = [
+            "Please confirm your cancellation:",
+            "Action: Cancel viewing",
+            f"Booking ID: {args.get('booking_id', '')}",
+            f"Customer: {args.get('customer_name', '')}",
+        ]
+    else:
+        lines = [f"Please confirm action: {tool_name}"]
+    lines.append("")
+    lines.append("Reply YES to confirm or NO to cancel.")
+    return "\n".join(lines)
+
+
+def _format_confirmed_slack_reply(tool_name: str, tool_result: Dict[str, Any]) -> str:
+    """Build a plain-text customer reply after an approved mutating MCP call."""
+    msg = str(tool_result.get("message") or "").strip()
+    if tool_result.get("status") == "success" and tool_name == "desk_book_viewing":
+        bid = str(tool_result.get("booking_id") or "").strip()
+        if bid and bid not in msg:
+            extra = f"Booking ID: {bid} (please keep this to cancel or reschedule)."
+            msg = f"{msg} {extra}".strip()
+    return msg or "Your request has been completed."
 
 _JSON_TYPE_TO_GEMINI = {
     "string": "STRING",
@@ -258,6 +316,7 @@ class SlackDeskBot:
         self.chat_sessions: Dict[str, Tuple[str, str]] = {}
         self.chat_messages: Dict[str, List[Dict[str, Any]]] = {}
         self.customer_names: Dict[str, str] = {}
+        self.pending_actions: Dict[str, Dict[str, Any]] = {}
         self.user_name_cache: Dict[str, str] = {}
         self._meta_lock = threading.Lock()
         self._seen_events: deque[str] = deque(maxlen=500)
@@ -307,6 +366,13 @@ class SlackDeskBot:
                 cname = str(rec.get("customer_name", "")).strip()
                 if cname:
                     self.customer_names[conv_key] = cname
+                pending = rec.get("pending_action")
+                if isinstance(pending, dict) and pending.get("name") in MUTATING_CUSTOMER_TOOLS:
+                    self.pending_actions[conv_key] = {
+                        "name": str(pending["name"]),
+                        "args": dict(pending.get("args") or {}),
+                        "lang_tag": str(pending.get("lang_tag") or "english"),
+                    }
 
                 kept: List[Dict[str, Any]] = []
                 for item in rec.get("history") or []:
@@ -371,6 +437,7 @@ class SlackDeskBot:
                     "started_at": started_at,
                     "customer_name": self.customer_names.get(conv_key, ""),
                     "history": hist,
+                    "pending_action": self.pending_actions.get(conv_key),
                 },
             )
         except Exception as exc:
@@ -469,6 +536,144 @@ class SlackDeskBot:
                 self._seen_events.append(k)
             return True
 
+    def _execute_confirmed_pending_action(
+        self,
+        conv_key: str,
+        pending: Dict[str, Any],
+        redacted_text: str,
+        *,
+        user_id: Optional[str],
+        customer_name: Optional[str],
+        lang_tag: str,
+        opted_out: bool,
+    ) -> str:
+        """Execute a previously staged mutating MCP call after explicit customer YES."""
+        fn_name = str(pending.get("name", ""))
+        fn_args = dict(pending.get("args") or {})
+        effective_lang = str(pending.get("lang_tag") or lang_tag)
+        turn_tools: List[Dict[str, Any]] = []
+        turn_guard_blocked = False
+        had_error = False
+
+        if fn_name not in ALLOWED_CUSTOMER_TOOLS:
+            guards.log_event("slack", user_id, "tool_allowlist", "blocked", fn_name)
+            turn_guard_blocked = True
+            had_error = True
+            raw_reply = f"Tool '{fn_name}' is not allowed."
+            turn_tools.append(
+                {
+                    "name": fn_name,
+                    "args": fn_args,
+                    "result": {"status": "blocked"},
+                    "summary": raw_reply,
+                }
+            )
+        else:
+            ok_id, id_reply = guards.check_identity(user_id, fn_name, fn_args)
+            if not ok_id:
+                guards.log_event("slack", user_id, "identity_check", "blocked", fn_name)
+                turn_guard_blocked = True
+                had_error = True
+                raw_reply = id_reply
+                turn_tools.append(
+                    {
+                        "name": fn_name,
+                        "args": fn_args,
+                        "result": {"status": "blocked"},
+                        "summary": id_reply,
+                    }
+                )
+            else:
+                try:
+                    tool_result = asyncio.run(
+                        _call_mcp_tool_async(
+                            self.desk_url,
+                            self.desk_token,
+                            fn_name,
+                            fn_args,
+                        )
+                    )
+                except DeskServerUnavailableError:
+                    print(
+                        f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
+                        file=sys.stderr,
+                    )
+                    self._record_and_save_slack_chat(
+                        conv_key,
+                        redacted_text,
+                        SERVICE_BUSY_REPLY,
+                        user_id=user_id,
+                        customer_name=customer_name,
+                        tools=turn_tools,
+                        had_error=True,
+                        guard_blocked=False,
+                        opted_out=opted_out,
+                    )
+                    return SERVICE_BUSY_REPLY
+
+                locked, _ = guards.note_tool_result(
+                    user_id,
+                    fn_name,
+                    tool_result.get("message", "") if isinstance(tool_result, dict) else "",
+                )
+                if locked:
+                    guards.log_event("slack", user_id, "lockout", "blocked", fn_name)
+                    turn_guard_blocked = True
+                if (
+                    fn_name == "desk_book_viewing"
+                    and isinstance(tool_result, dict)
+                    and tool_result.get("status") == "success"
+                ):
+                    guards.note_booking(user_id, str(fn_args.get("customer_name", "")))
+                customer_memory.update_profile_from_tool(
+                    user_id,
+                    fn_name,
+                    fn_args,
+                    tool_result,
+                    preferred_language=effective_lang,
+                )
+                turn_tools.append(
+                    {
+                        "name": fn_name,
+                        "args": fn_args,
+                        "result": tool_result if isinstance(tool_result, dict) else {},
+                        "summary": str(tool_result.get("message", ""))[:300]
+                        if isinstance(tool_result, dict)
+                        else str(tool_result)[:300],
+                    }
+                )
+                raw_reply = _format_confirmed_slack_reply(
+                    fn_name,
+                    tool_result if isinstance(tool_result, dict) else {},
+                )
+
+        pre_filter = clean_reply(raw_reply).strip()
+        final_reply = guards.filter_output(pre_filter) if pre_filter else "Your request has been processed."
+        if final_reply != pre_filter:
+            guards.log_event("slack", user_id, "filter_output", "scrubbed", final_reply)
+
+        hist_contents = list(self.histories.get(conv_key, []))
+        hist_contents.append(types.Content(role="user", parts=[types.Part.from_text(text=redacted_text)]))
+        hist_contents.append(types.Content(role="model", parts=[types.Part.from_text(text=final_reply)]))
+        self.histories[conv_key] = _trim_history(hist_contents, MAX_HISTORY_MESSAGES)
+        self._persist_conv_state(
+            conv_key,
+            add_user_text=redacted_text,
+            add_model_text=final_reply,
+        )
+        self._record_and_save_slack_chat(
+            conv_key,
+            redacted_text,
+            final_reply,
+            user_id=user_id,
+            customer_name=customer_name,
+            tools=turn_tools,
+            had_error=had_error or turn_guard_blocked,
+            guard_blocked=turn_guard_blocked,
+            opted_out=opted_out,
+        )
+        return final_reply
+
     def handle_user_message(
         self,
         conv_key: str,
@@ -490,6 +695,7 @@ class SlackDeskBot:
                 self.chat_sessions.pop(conv_key, None)
                 self.chat_messages.pop(conv_key, None)
                 self.customer_names.pop(conv_key, None)
+                self.pending_actions.pop(conv_key, None)
             return customer_memory.FORGET_REPLY
 
         opted_out = followups.is_opt_out_text(user_text)
@@ -524,6 +730,51 @@ class SlackDeskBot:
 
         lock = self._get_lock(conv_key)
         with lock:
+            pending = self.pending_actions.get(conv_key)
+            if pending is not None:
+                norm_reply = guards.normalize(user_text).strip()
+                if _YES_CONFIRM_RE.match(norm_reply):
+                    self.pending_actions.pop(conv_key, None)
+                    return self._execute_confirmed_pending_action(
+                        conv_key,
+                        pending,
+                        redacted_text,
+                        user_id=user_id,
+                        customer_name=customer_name,
+                        lang_tag=lang_tag,
+                        opted_out=opted_out,
+                    )
+                if _NO_CONFIRM_RE.match(norm_reply):
+                    self.pending_actions.pop(conv_key, None)
+                    cancel_msg = "Okay, I cancelled that request. No changes were made."
+                    hist_contents = list(self.histories.get(conv_key, []))
+                    hist_contents.append(
+                        types.Content(role="user", parts=[types.Part.from_text(text=redacted_text)])
+                    )
+                    hist_contents.append(
+                        types.Content(role="model", parts=[types.Part.from_text(text=cancel_msg)])
+                    )
+                    self.histories[conv_key] = _trim_history(hist_contents, MAX_HISTORY_MESSAGES)
+                    self._persist_conv_state(
+                        conv_key,
+                        add_user_text=redacted_text,
+                        add_model_text=cancel_msg,
+                    )
+                    self._record_and_save_slack_chat(
+                        conv_key,
+                        redacted_text,
+                        cancel_msg,
+                        user_id=user_id,
+                        customer_name=customer_name,
+                        tools=[],
+                        had_error=False,
+                        guard_blocked=False,
+                        opted_out=opted_out,
+                    )
+                    return cancel_msg
+                # Customer changed their mind or typed a new request; drop stale confirmation.
+                self.pending_actions.pop(conv_key, None)
+
             prior_history = list(self.histories.get(conv_key, []))
             working_contents = list(prior_history)
             user_msg_idx = len(working_contents)
@@ -580,13 +831,24 @@ class SlackDeskBot:
 
                 function_calls = getattr(response, "function_calls", None)
                 if function_calls:
-                    if response.candidates and response.candidates[0].content:
+                    has_mutating = any(
+                        str(fc.name) in MUTATING_CUSTOMER_TOOLS for fc in function_calls
+                    )
+                    if not has_mutating and response.candidates and response.candidates[0].content:
                         working_contents.append(response.candidates[0].content)
 
                     tool_parts: List[types.Part] = []
+                    staged_mutating: Optional[Dict[str, Any]] = None
                     for fc in function_calls:
                         fn_name = str(fc.name)
                         fn_args = dict(fc.args or {})
+                        if fn_name in MUTATING_CUSTOMER_TOOLS:
+                            staged_mutating = {
+                                "name": fn_name,
+                                "args": fn_args,
+                                "lang_tag": lang_tag,
+                            }
+                            break
                         if fn_name not in ALLOWED_CUSTOMER_TOOLS:
                             guards.log_event("slack", user_id, "tool_allowlist", "blocked", fn_name)
                             turn_guard_blocked = True
@@ -682,6 +944,41 @@ class SlackDeskBot:
                                 response={"result": tool_result},
                             )
                         )
+
+                    if staged_mutating is not None:
+                        self.pending_actions[conv_key] = staged_mutating
+                        confirm_raw = _describe_pending_slack_action(
+                            staged_mutating["name"],
+                            staged_mutating["args"],
+                        )
+                        confirm_reply = guards.filter_output(clean_reply(confirm_raw))
+                        if not confirm_reply:
+                            confirm_reply = "Please reply YES to confirm or NO to cancel."
+                        hist_contents = list(prior_history)
+                        hist_contents.append(
+                            types.Content(role="user", parts=[types.Part.from_text(text=redacted_text)])
+                        )
+                        hist_contents.append(
+                            types.Content(role="model", parts=[types.Part.from_text(text=confirm_reply)])
+                        )
+                        self.histories[conv_key] = _trim_history(hist_contents, MAX_HISTORY_MESSAGES)
+                        self._persist_conv_state(
+                            conv_key,
+                            add_user_text=redacted_text,
+                            add_model_text=confirm_reply,
+                        )
+                        self._record_and_save_slack_chat(
+                            conv_key,
+                            redacted_text,
+                            confirm_reply,
+                            user_id=user_id,
+                            customer_name=customer_name,
+                            tools=turn_tools,
+                            had_error=turn_guard_blocked,
+                            guard_blocked=turn_guard_blocked,
+                            opted_out=opted_out,
+                        )
+                        return confirm_reply
 
                     working_contents.append(
                         types.Content(

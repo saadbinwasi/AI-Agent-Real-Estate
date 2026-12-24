@@ -240,12 +240,13 @@ def main() -> int:
         )
         no_hint_before = "Known from earlier" not in rec_models.seen_inputs[0]
 
-        # Second turn triggers booking -> updates name & past_viewings AND sees search profile hint
+        # Second turn triggers booking -> stages YES/NO confirmation; "yes" executes booking
         bot1.handle_user_message(
             "dm:U_MEM",
             "109 book kardo Bilal Khan 25 Dec 3 PM",
             user_id="U_MEM",
         )
+        bot1.handle_user_message("dm:U_MEM", "yes", user_id="U_MEM")
         prof = customer_memory.load_profile("U_MEM")
         check(
             "Profile built from search + booking with structured fields only",

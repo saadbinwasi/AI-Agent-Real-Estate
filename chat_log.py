@@ -198,3 +198,18 @@ def load_chats() -> List[Dict[str, Any]]:
         return []
     chats.sort(key=lambda c: c.get("last_activity", ""), reverse=True)
     return chats
+
+
+def load_chat(chat_id: str) -> Optional[Dict[str, Any]]:
+    """Read one saved chat JSON by chat_id cleanly; returns None if missing/invalid."""
+    try:
+        clean_id = str(chat_id or "").strip()
+        if not clean_id or not re.match(r"^[A-Za-z0-9_-]+$", clean_id):
+            return None
+        path = CHAT_DIR / f"{clean_id}.json"
+        if not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None

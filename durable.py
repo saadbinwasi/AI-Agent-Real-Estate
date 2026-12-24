@@ -194,3 +194,68 @@ def maybe_crash(point: str) -> None:
     target = os.getenv("DURABLE_CRASH_AT", "").strip()
     if target and target == str(point):
         raise SystemExit(3)
+
+
+_UNSET = object()
+
+
+def save_web_session(
+    chat_id: str,
+    guard_user_id: str,
+    chat_started_at: str,
+    delivered_followups: Optional[list[str]] = None,
+    pending_checkpoint: Any = _UNSET,
+) -> None:
+    """Persist active Streamlit chat metadata and confirmation checkpoint in state/web_sessions.json."""
+    clean_cid = str(chat_id or "").strip()
+    if not clean_cid:
+        return
+    if pending_checkpoint is _UNSET:
+        existing = load_state("web_sessions", clean_cid)
+        cp_val = existing.get("pending_checkpoint") if isinstance(existing, dict) else None
+    else:
+        cp_val = pending_checkpoint
+    save_state(
+        "web_sessions",
+        clean_cid,
+        {
+            "guard_user_id": str(guard_user_id or ""),
+            "chat_started_at": str(chat_started_at or ""),
+            "delivered_followups": sorted(set(str(x) for x in (delivered_followups or []))),
+            "pending_checkpoint": cp_val if isinstance(cp_val, dict) else None,
+            "updated_at": time.time(),
+        },
+    )
+
+
+def load_web_session(chat_id: str) -> Optional[Dict[str, Any]]:
+    """Load persisted Streamlit web session metadata by chat_id."""
+    clean_cid = str(chat_id or "").strip()
+    if not clean_cid:
+        return None
+    val = load_state("web_sessions", clean_cid)
+    return dict(val) if isinstance(val, dict) else None
+
+
+def save_web_checkpoint(chat_id: str, checkpoint: Optional[Dict[str, Any]]) -> None:
+    """Update only pending_checkpoint on an existing or minimal web session record."""
+    clean_cid = str(chat_id or "").strip()
+    if not clean_cid:
+        return
+    existing = load_web_session(clean_cid) or {}
+    save_web_session(
+        clean_cid,
+        str(existing.get("guard_user_id", "")),
+        str(existing.get("chat_started_at", "")),
+        existing.get("delivered_followups") or [],
+        pending_checkpoint=checkpoint,
+    )
+
+
+def load_web_checkpoint(chat_id: str) -> Optional[Dict[str, Any]]:
+    """Load saved pending_checkpoint dict for a Streamlit chat, if present."""
+    sess = load_web_session(chat_id)
+    if not isinstance(sess, dict):
+        return None
+    cp = sess.get("pending_checkpoint")
+    return dict(cp) if isinstance(cp, dict) else None

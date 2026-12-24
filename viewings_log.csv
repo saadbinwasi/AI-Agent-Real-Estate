@@ -11,3 +11,33 @@ logged_at,event,customer_name,property_id,property_name,viewing_time,agent_name,
 2026-12-04 20:57:48,booked,sara,103,North Nazimabad - 3 Bed Portion (Rent),Fri 11 Dec 2026 - 12:00 PM,Ayesha,
 2026-12-04 20:59:07,booked,sara,104,North Nazimabad - 3 Bed Portion (Sale),Sat 5 Dec 2026 - 10:00 AM,Ayesha,
 2026-12-11 01:07:19,booked,Hania,135,DHA Phase 6 - 3 Bed Flat (Rent),Sat 12 Dec 2026 - 3:00 PM,Hamza,
+2026-12-12 04:13:01,booked,kashif,109,Clifton - 3 Bed Flat (Rent),Sun 13 Dec 2026 - 4:00 PM,Hamza,
+2026-12-12 04:18:44,cancelled,kashif,109,Clifton - 3 Bed Flat (Rent),Sun 13 Dec 2026 - 4:00 PM,Hamza,
+2026-12-17 11:29:36,booked,sadia ali,109,Clifton - 3 Bed Flat (Rent),Mon 21 Dec 2026 - 3:00 PM,Hamza,
+2026-12-17 11:39:33,cancelled,sadia ali,109,Clifton - 3 Bed Flat (Rent),Mon 21 Dec 2026 - 3:00 PM,Hamza,
+2026-12-17 12:05:40,booked,saad bin wasi,109,Clifton - 3 Bed Flat (Rent),Fri 18 Dec 2026 - 4:00 PM,Hamza,
+2026-12-17 12:08:01,booked,Namrah Khan,109,Clifton - 3 Bed Flat (Rent),Fri 18 Dec 2026 - 2:00 PM,Hamza,
+2026-12-19 22:48:26,booked,abu bakar,102,Gulshan-e-Iqbal - 4 Bed House (Sale),Mon 21 Dec 2026 - 2:00 PM,Saad,
+2026-12-20 08:03:53,booked,fatika hassan,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Sun 20 Dec 2026 - 11:00 AM,Saad,
+2026-12-20 13:24:25,booked,azam ali khan,109,Clifton - 3 Bed Flat (Rent),Mon 21 Dec 2026 - 3:00 PM,Hamza,
+2026-12-20 13:50:17,booked,asim azhar,109,Clifton - 3 Bed Flat (Rent),Mon 21 Dec 2026 - 4:00 PM,Hamza,
+2026-12-20 13:57:15,booked,samar,109,Clifton - 3 Bed Flat (Rent),Mon 21 Dec 2026 - 10:00 AM,Hamza,booking_id=PT-ZRGQM7
+2026-12-20 13:58:35,rescheduled,samar,109,Clifton - 3 Bed Flat (Rent),Mon 21 Dec 2026 - 12:00 PM,Hamza,changed from Mon 21 Dec 2026 - 10:00 AM | booking_id=PT-ZRGQM7
+2026-12-23 13:39:48,booked,abdul wasi,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 4:00 PM,Hamza,booking_id=PT-EVL9EP
+2026-12-23 14:01:47,booked,Zulfikar,109,Clifton - 3 Bed Flat (Rent),Fri 25 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-MCNKUH
+2026-12-23 14:02:35,cancelled,Zulfikar,109,Clifton - 3 Bed Flat (Rent),Fri 25 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-MCNKUH
+2026-12-23 15:20:06,cancelled,abdul wasi,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 4:00 PM,Hamza,booking_id=PT-EVL9EP
+2026-12-23 17:15:26,booked,wania adnan,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 11:00 AM,Hamza,booking_id=PT-FM7FB9
+2026-12-23 17:21:29,booked,ali raza,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 12:00 PM,Hamza,booking_id=PT-HRR9LS
+2026-12-23 17:26:38,booked,azam,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 4:00 PM,Hamza,booking_id=PT-EHKQR7
+2026-12-23 18:10:18,booked,areeka,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 3:00 PM,Hamza,booking_id=PT-84TXTT
+2026-12-23 18:23:24,cancelled,areeka,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 3:00 PM,Hamza,booking_id=PT-84TXTT
+2026-12-23 18:24:37,booked,areeka,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 3:00 PM,Hamza,booking_id=PT-NRNHY8
+2026-12-23 18:31:43,booked,sarah,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-AAXKR5
+2026-12-23 18:34:10,cancelled,sarah,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-AAXKR5
+2026-12-23 18:52:37,booked,sarah,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-MSL887
+2026-12-23 18:54:36,cancelled,sarah,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-MSL887
+2026-12-24 00:54:35,booked,zoya,109,Clifton - 3 Bed Flat (Rent),Thu 24 Dec 2026 - 5:00 PM,Hamza,booking_id=PT-AGSQ6J
+2026-12-24 16:33:57,booked,Asher Ali,109,Clifton - 3 Bed Flat (Rent),Fri 25 Dec 2026 - 3:00 PM,Hamza,booking_id=PT-SEEPAV
+2026-12-24 19:13:04,booked,wania,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Fri 25 Dec 2026 - 3:00 PM,Saad,booking_id=PT-JXAEZX
+2026-12-24 19:13:57,cancelled,wania,101,Gulshan-e-Iqbal - 2 Bed Flat (Rent),Fri 25 Dec 2026 - 3:00 PM,Saad,booking_id=PT-JXAEZX
