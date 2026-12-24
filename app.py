@@ -58,6 +58,13 @@ from brain import (
     tool_map,
 )
 
+# Force Karachi timezone on cloud Linux containers (where default TZ is UTC)
+os.environ["TZ"] = "Asia/Karachi"
+try:
+    time.tzset()
+except Exception:
+    pass
+
 # Load environment variables
 load_dotenv()
 
