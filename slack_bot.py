@@ -843,12 +843,80 @@ class SlackDeskBot:
                         fn_name = str(fc.name)
                         fn_args = dict(fc.args or {})
                         if fn_name in MUTATING_CUSTOMER_TOOLS:
-                            staged_mutating = {
-                                "name": fn_name,
-                                "args": fn_args,
-                                "lang_tag": lang_tag,
-                            }
-                            break
+                            ok_id, id_reply = guards.check_identity(user_id, fn_name, fn_args)
+                            if not ok_id:
+                                guards.log_event("slack", user_id, "identity_check", "blocked", fn_name)
+                                turn_guard_blocked = True
+                                tool_result = {"status": "error", "message": id_reply}
+                                turn_tools.append(
+                                    {
+                                        "name": fn_name,
+                                        "args": fn_args,
+                                        "result": {"status": "blocked"},
+                                        "summary": id_reply,
+                                    }
+                                )
+                            else:
+                                try:
+                                    tool_result = asyncio.run(
+                                        _call_mcp_tool_async(
+                                            self.desk_url,
+                                            self.desk_token,
+                                            fn_name,
+                                            {**fn_args, "dry_run": True},
+                                        )
+                                    )
+                                except DeskServerUnavailableError:
+                                    print(
+                                        f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
+                                        file=sys.stderr,
+                                    )
+                                    self._record_and_save_slack_chat(
+                                        conv_key,
+                                        redacted_text,
+                                        SERVICE_BUSY_REPLY,
+                                        user_id=user_id,
+                                        customer_name=customer_name,
+                                        tools=turn_tools,
+                                        had_error=True,
+                                        guard_blocked=turn_guard_blocked,
+                                        opted_out=opted_out,
+                                    )
+                                    return SERVICE_BUSY_REPLY
+
+                                if isinstance(tool_result, dict) and tool_result.get("status") == "needs_confirmation":
+                                    staged_mutating = {
+                                        "name": fn_name,
+                                        "args": fn_args,
+                                        "lang_tag": lang_tag,
+                                    }
+                                    break
+
+                                locked, _ = guards.note_tool_result(
+                                    user_id,
+                                    fn_name,
+                                    tool_result.get("message", "") if isinstance(tool_result, dict) else "",
+                                )
+                                if locked:
+                                    guards.log_event("slack", user_id, "lockout", "blocked", fn_name)
+                                    turn_guard_blocked = True
+                                turn_tools.append(
+                                    {
+                                        "name": fn_name,
+                                        "args": fn_args,
+                                        "result": tool_result if isinstance(tool_result, dict) else {},
+                                        "summary": str(tool_result.get("message", ""))[:300]
+                                        if isinstance(tool_result, dict)
+                                        else str(tool_result)[:300],
+                                    }
+                                )
+                            tool_parts.append(
+                                types.Part.from_function_response(
+                                    name=fn_name,
+                                    response={"result": tool_result},
+                                )
+                            )
+                            continue
                         if fn_name not in ALLOWED_CUSTOMER_TOOLS:
                             guards.log_event("slack", user_id, "tool_allowlist", "blocked", fn_name)
                             turn_guard_blocked = True
@@ -980,6 +1048,8 @@ class SlackDeskBot:
                         )
                         return confirm_reply
 
+                    if has_mutating and response.candidates and response.candidates[0].content:
+                        working_contents.append(response.candidates[0].content)
                     working_contents.append(
                         types.Content(
                             role="tool",

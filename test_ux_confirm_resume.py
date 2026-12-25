@@ -366,6 +366,12 @@ def main() -> int:
                     "status": "success",
                     "properties": [{"property_id": "109", "area": "Clifton", "listing": "rent", "bedrooms": 3}],
                 }
+            if tool_name in slack_bot.MUTATING_CUSTOMER_TOOLS and args.get("dry_run"):
+                return {
+                    "status": "needs_confirmation",
+                    "property_id": str(args.get("property_id", "109")),
+                    "message": "Ready for customer confirmation.",
+                }
             if tool_name == "desk_book_viewing":
                 return {
                     "status": "success",
@@ -420,14 +426,16 @@ def main() -> int:
             desk_token="tok",
         )
 
-        # Stage book -> search runs via MCP, book must NOT run yet
+        # Stage book -> search + dry_run pre-check run via MCP, real book write must NOT run yet
         r_stage = bot1.handle_user_message("dm:U_Z", "109 book kardo Zainab 25 Dec 3 PM", user_id="U_Z")
-        mut_before_no = [c for c in mcp_calls if c[0] in slack_bot.MUTATING_CUSTOMER_TOOLS]
+        mut_before_no = [
+            c for c in mcp_calls
+            if c[0] in slack_bot.MUTATING_CUSTOMER_TOOLS and not c[1].get("dry_run")
+        ]
         check(
-            "Book staging runs read-only search only and asks YES/NO",
+            "Book staging runs read-only search/pre-check only and asks YES/NO",
             "Please confirm your booking" in r_stage
             and "Reply YES to confirm or NO to cancel." in r_stage
-            and len(mcp_calls) == 1
             and mcp_calls[0][0] == "desk_search_properties"
             and len(mut_before_no) == 0,
             f"mcp_calls={mcp_calls}",
@@ -436,7 +444,10 @@ def main() -> int:
         # NO -> cancels without MCP or Gemini calls
         calls_before_no = models1.calls
         r_no = bot1.handle_user_message("dm:U_Z", "nahi", user_id="U_Z")
-        mut_after_no = [c for c in mcp_calls if c[0] in slack_bot.MUTATING_CUSTOMER_TOOLS]
+        mut_after_no = [
+            c for c in mcp_calls
+            if c[0] in slack_bot.MUTATING_CUSTOMER_TOOLS and not c[1].get("dry_run")
+        ]
         check(
             "NO reply cancels pending booking with zero MCP or Gemini calls",
             "cancelled" in r_no.lower()
@@ -509,7 +520,7 @@ def main() -> int:
             f"stage={r_cancel_stage!r}, yes={r_cancel_yes!r}",
         )
 
-        # Identity guard check still enforces on YES
+        # Identity guard check blocks unauthorized user before staging YES/NO with 0 MCP calls
         models3 = _FakeModels(
             [
                 _FakeResp(
@@ -519,7 +530,10 @@ def main() -> int:
                             {"customer_name": "Zainab", "booking_id": "PT-UX9999"},
                         )
                     ]
-                )
+                ),
+                _FakeResp(
+                    text="Please use the name you previously booked with from this account."
+                ),
             ]
         )
         bot3 = slack_bot.SlackDeskBot(
@@ -528,11 +542,11 @@ def main() -> int:
             desk_token="tok",
         )
         count_before_intruder = len(mcp_calls)
-        bot3.handle_user_message("dm:U_OTHER", "cancel Zainab booking", user_id="U_OTHER")
-        r_intruder = bot3.handle_user_message("dm:U_OTHER", "yes", user_id="U_OTHER")
+        r_intruder = bot3.handle_user_message("dm:U_OTHER", "cancel Zainab booking", user_id="U_OTHER")
         check(
-            "Identity guard blocks unauthorized user on YES with 0 MCP writes",
+            "Identity guard blocks unauthorized user before YES/NO with 0 MCP calls",
             len(mcp_calls) == count_before_intruder
+            and "dm:U_OTHER" not in bot3.pending_actions
             and "previously booked with from this account" in r_intruder.lower(),
             f"reply={r_intruder}",
         )

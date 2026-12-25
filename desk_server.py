@@ -256,6 +256,7 @@ def desk_book_viewing(
     customer_name: str,
     property_id: str,
     viewing_time: str,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     try:
         arg_err = _validate_text_args(
@@ -265,14 +266,16 @@ def desk_book_viewing(
         )
         if arg_err:
             return arg_err
-        cap_err = _check_global_write_cap()
-        if cap_err:
-            return cap_err
+        if not dry_run:
+            cap_err = _check_global_write_cap()
+            if cap_err:
+                return cap_err
         with _write_lock:
             result = book_viewing(
                 customer_name=customer_name,
                 property_id=property_id,
                 viewing_time=viewing_time,
+                dry_run=dry_run,
             )
         return _sanitize_agent_result(result, "booking the viewing")
     except Exception:
@@ -295,6 +298,7 @@ def desk_find_my_bookings(
 def desk_cancel_viewing(
     customer_name: str,
     booking_id: str,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     try:
         arg_err = _validate_text_args(
@@ -303,13 +307,15 @@ def desk_cancel_viewing(
         )
         if arg_err:
             return arg_err
-        cap_err = _check_global_write_cap()
-        if cap_err:
-            return cap_err
+        if not dry_run:
+            cap_err = _check_global_write_cap()
+            if cap_err:
+                return cap_err
         with _write_lock:
             result = cancel_viewing(
                 customer_name=customer_name,
                 booking_id=booking_id,
+                dry_run=dry_run,
             )
         return _sanitize_agent_result(result, "cancelling the viewing")
     except Exception:
@@ -321,6 +327,7 @@ def desk_reschedule_viewing(
     booking_id: str,
     new_time: str,
     different_agent: bool = False,
+    dry_run: bool = False,
 ) -> Dict[str, Any]:
     try:
         arg_err = _validate_text_args(
@@ -330,15 +337,17 @@ def desk_reschedule_viewing(
         )
         if arg_err:
             return arg_err
-        cap_err = _check_global_write_cap()
-        if cap_err:
-            return cap_err
+        if not dry_run:
+            cap_err = _check_global_write_cap()
+            if cap_err:
+                return cap_err
         with _write_lock:
             result = reschedule_viewing(
                 customer_name=customer_name,
                 booking_id=booking_id,
                 new_time=new_time,
                 different_agent=different_agent,
+                dry_run=dry_run,
             )
         return _sanitize_agent_result(result, "rescheduling the viewing")
     except Exception:
