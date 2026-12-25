@@ -1641,8 +1641,58 @@ def run_agent_turn(
                     mutating_fc = fc
                     break
 
-            # If Rule 4 applies: execute non-mutating calls, then pause for human click
+            # If Rule 4 applies: run read-only pre-check first; only pause if valid & slot free
             if mutating_fc is not None:
+                mut_name = mutating_fc.name
+                mut_args = dict(mutating_fc.args or {})
+                ok_id, id_reply = guards.check_identity(uid, mut_name, mut_args)
+                if not ok_id:
+                    guards.log_event("streamlit", uid, "identity_check", "blocked", mut_name)
+                    precheck_res = {"status": "error", "message": id_reply}
+                else:
+                    mut_fn = tool_map.get(mut_name)
+                    precheck_res = (
+                        mut_fn(**mut_args, dry_run=True)
+                        if mut_fn
+                        else {"status": "error", "message": "Tool not found"}
+                    )
+                    if isinstance(precheck_res, dict) and precheck_res.get("status") != "needs_confirmation":
+                        locked, _ = guards.note_tool_result(uid, mut_name, precheck_res.get("message", ""))
+                        if locked:
+                            guards.log_event("streamlit", uid, "lockout", "blocked", mut_name)
+
+                if not (isinstance(precheck_res, dict) and precheck_res.get("status") == "needs_confirmation"):
+                    tool_response_parts: List[types.Part] = []
+                    for fc in function_calls:
+                        fn_name = fc.name
+                        fn_args = dict(fc.args or {})
+                        if fc == mutating_fc:
+                            res = precheck_res
+                        else:
+                            ok_other, id_other = guards.check_identity(uid, fn_name, fn_args)
+                            if not ok_other:
+                                guards.log_event("streamlit", uid, "identity_check", "blocked", fn_name)
+                                res = {"status": "error", "message": id_other}
+                            else:
+                                tool_fn = tool_map.get(fn_name)
+                                res = tool_fn(**fn_args) if tool_fn else {"status": "error", "message": "Tool not found"}
+                                locked, _ = guards.note_tool_result(uid, fn_name, res.get("message", "") if isinstance(res, dict) else "")
+                                if locked:
+                                    guards.log_event("streamlit", uid, "lockout", "blocked", fn_name)
+                        turn_tools_recorded.append({
+                            "name": fn_name,
+                            "args": fn_args,
+                            "summary": format_tool_result(fn_name, res),
+                            "result": res,
+                        })
+                        tool_response_parts.append(
+                            types.Part.from_function_response(name=fn_name, response={"result": res})
+                        )
+                    st.session_state.gemini_contents.append(
+                        types.Content(role="tool", parts=tool_response_parts)
+                    )
+                    continue
+
                 non_mutating_parts: List[types.Part] = []
                 for fc in function_calls:
                     if fc == mutating_fc:
@@ -1669,8 +1719,6 @@ def run_agent_turn(
                         types.Part.from_function_response(name=fn_name, response={"result": res})
                     )
 
-                mut_name = mutating_fc.name
-                mut_args = dict(mutating_fc.args or {})
                 pending_fc_list = [
                     {"name": fc.name, "args": dict(fc.args or {})}
                     for fc in function_calls

@@ -843,6 +843,7 @@ def _book_viewing_unguarded(
     customer_name: Optional[str] = None,
     property_id: Optional[str] = None,
     viewing_time: Optional[str] = None,
+    dry_run: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -956,6 +957,18 @@ def _book_viewing_unguarded(
                 date_str=date_str,
                 area=area,
             )
+
+        if dry_run:
+            return {
+                "status": "needs_confirmation",
+                "property_id": str(target_property["property_id"]),
+                "viewing_time": viewing_time_readable,
+                "property_details": target_property,
+                "message": (
+                    f"Viewing slot on {viewing_time_readable} for Property ID "
+                    f"{target_property['property_id']} is available. Ready for customer confirmation."
+                ),
+            }
 
         # Step d: Slot is free - reserve it and save
         target_slot["status"] = "booked"
@@ -1148,6 +1161,7 @@ def _find_future_booking_slot(
 def cancel_viewing(
     customer_name: Optional[str] = None,
     booking_id: Optional[str] = None,
+    dry_run: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -1179,6 +1193,18 @@ def cancel_viewing(
             agent_name = target_slot["agent_name"].strip()
             slot_dt = datetime.strptime(f"{target_slot['date'].strip()} {target_slot['time'].strip()}", "%Y-%m-%d %H:%M")
             readable_time = format_viewing_time(slot_dt)
+
+            if dry_run:
+                return {
+                    "status": "needs_confirmation",
+                    "booking_id": clean_bid,
+                    "property_id": clean_pid,
+                    "viewing_time": readable_time,
+                    "message": (
+                        f"Found Booking ID {clean_bid} for Property ID {clean_pid} on {readable_time}. "
+                        "Ready for customer confirmation."
+                    ),
+                }
 
             # Free the slot in agent_slots.csv
             target_slot["status"] = "free"
@@ -1220,7 +1246,7 @@ def cancel_viewing(
                 "message": f"Cancellation failed due to unexpected error: {str(exc)}",
             }
 
-    if clean_bid:
+    if clean_bid and not dry_run:
         return durable.run_once(f"cancel:{clean_bid}", _do_cancel, ttl_seconds=7 * 86400)
     return _do_cancel()
 
@@ -1234,6 +1260,7 @@ def reschedule_viewing(
     booking_id: Optional[str] = None,
     new_time: Optional[str] = None,
     different_agent: Optional[bool] = False,
+    dry_run: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     """
@@ -1348,6 +1375,19 @@ def reschedule_viewing(
                     area=area,
                 )
 
+            if dry_run:
+                return {
+                    "status": "needs_confirmation",
+                    "booking_id": clean_bid,
+                    "property_id": clean_pid,
+                    "viewing_time": new_time_readable,
+                    "property_details": target_property,
+                    "message": (
+                        f"New slot {new_time_readable} is available for Booking ID {clean_bid} "
+                        f"(Property ID {clean_pid}). Ready for customer confirmation."
+                    ),
+                }
+
             # Step 1: Book the new slot first
             target_slot["status"] = "booked"
             target_slot["customer_name"] = clean_name
@@ -1415,7 +1455,7 @@ def reschedule_viewing(
                 "message": f"Rescheduling failed due to unexpected error: {str(exc)}",
             }
 
-    if clean_bid and clean_new_time:
+    if clean_bid and clean_new_time and not dry_run:
         return durable.run_once(f"resched:{clean_bid}:{clean_new_time}", _do_reschedule, ttl_seconds=600)
     return _do_reschedule()
 
@@ -1448,6 +1488,7 @@ def book_viewing(
     customer_name: Optional[str] = None,
     property_id: Optional[str] = None,
     viewing_time: Optional[str] = None,
+    dry_run: bool = False,
     **kwargs: Any,
 ) -> Dict[str, Any]:
     norm_name = " ".join(str(customer_name or "").strip().lower().split())
@@ -1476,10 +1517,11 @@ def book_viewing(
             customer_name=customer_name,
             property_id=property_id,
             viewing_time=viewing_time,
+            dry_run=dry_run,
             **kwargs,
         )
 
-    if norm_name and clean_pid and clean_time:
+    if norm_name and clean_pid and clean_time and not dry_run:
         return durable.run_once(
             f"book:{norm_name}:{clean_pid}:{clean_time}",
             _do_book,
