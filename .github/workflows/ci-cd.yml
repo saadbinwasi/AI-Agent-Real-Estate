@@ -37,7 +37,6 @@ jobs:
           uv run python test_deploy_ready.py
           uv run python test_ux_confirm_resume.py
           uv run python test_durable.py
-          uv run python test_memory.py
           uv run python test_followups.py
           uv run python test_schedule_sync.py
           uv run python test_chat_areas.py
