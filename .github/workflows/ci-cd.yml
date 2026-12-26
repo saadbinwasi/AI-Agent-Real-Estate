@@ -55,9 +55,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Run update_desk.sh over SSH
-        uses: appleboy/ssh-action@v1
-        with:
-          host: ${{ secrets.EC2_HOST }}
-          username: ${{ secrets.EC2_USER }}
-          key: ${{ secrets.EC2_SSH_KEY }}
-          script: bash ~/update_desk.sh
+        env:
+          EC2_HOST: ${{ secrets.EC2_HOST }}
+          EC2_USER: ${{ secrets.EC2_USER }}
+          EC2_SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+        run: |
+          if [ -z "$EC2_SSH_KEY" ] || [ -z "$EC2_HOST" ] || [ -z "$EC2_USER" ]; then
+            echo "Missing EC2_HOST, EC2_USER, or EC2_SSH_KEY secret"
+            exit 1
+          fi
+          mkdir -p ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_deploy.pem
+          chmod 600 ~/.ssh/ec2_deploy.pem
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2_deploy.pem "${EC2_USER}@${EC2_HOST}" "bash ~/update_desk.sh"
+          rm -f ~/.ssh/ec2_deploy.pem
