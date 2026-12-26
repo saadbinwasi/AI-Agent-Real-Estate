@@ -64,8 +64,10 @@ jobs:
             echo "Missing EC2_HOST, EC2_USER, or EC2_SSH_KEY secret"
             exit 1
           fi
+          HOST_CLEAN=$(printf '%s' "$EC2_HOST" | tr -d ' \t\r\n"'\''')
+          USER_CLEAN=$(printf '%s' "$EC2_USER" | tr -d ' \t\r\n"'\''')
           mkdir -p ~/.ssh
           printf '%s\n' "$EC2_SSH_KEY" | tr -d '\r' > ~/.ssh/ec2_deploy.pem
           chmod 600 ~/.ssh/ec2_deploy.pem
-          ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2_deploy.pem "${EC2_USER}@${EC2_HOST}" "bash ~/update_desk.sh"
+          ssh -o StrictHostKeyChecking=no -i ~/.ssh/ec2_deploy.pem "${USER_CLEAN}@${HOST_CLEAN}" "bash ~/update_desk.sh"
           rm -f ~/.ssh/ec2_deploy.pem
