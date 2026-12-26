@@ -214,6 +214,12 @@ def main() -> int:
                     "status": "success",
                     "properties": [{"property_id": "109", "area": "Clifton", "listing": "rent", "bedrooms": 3, "status": "available"}],
                 }
+            if tool_name == "desk_book_viewing" and args.get("dry_run"):
+                return {
+                    "status": "needs_confirmation",
+                    "property_id": str(args.get("property_id", "109")),
+                    "message": "Ready for customer confirmation.",
+                }
             if tool_name == "desk_book_viewing":
                 return {
                     "status": "success",
