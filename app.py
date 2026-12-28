@@ -87,7 +87,7 @@ def _start_stdio_mcp_server() -> Optional[subprocess.Popen]:
         return None
     try:
         return subprocess.Popen(
-            [sys.executable, str(server_path)],
+            [sys.executable, str(server_path), "--stdio"],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
