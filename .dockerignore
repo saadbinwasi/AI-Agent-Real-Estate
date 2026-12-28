@@ -1,0 +1,9 @@
+.git
+.venv
+.env
+__pycache__/
+*.pyc
+*.bak
+state/
+chat_logs/
+.pytest_cache/
