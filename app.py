@@ -22,6 +22,8 @@ import html as html_lib
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import uuid
 from datetime import datetime
@@ -75,6 +77,38 @@ st.set_page_config(
     layout="wide",
     initial_sidebar_state="expanded",
 )
+
+
+@st.cache_resource
+def _start_stdio_mcp_server() -> Optional[subprocess.Popen]:
+    """Start desk_server.py in stdio mode inside this app container."""
+    server_path = Path(__file__).resolve().parent / "desk_server.py"
+    if not server_path.is_file():
+        return None
+    try:
+        return subprocess.Popen(
+            [sys.executable, str(server_path)],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            cwd=str(server_path.parent),
+        )
+    except Exception:
+        return None
+
+
+def get_stdio_mcp_status() -> str:
+    """Return status of the in-app stdio MCP server without launching during bare unit tests."""
+    try:
+        from streamlit.runtime.scriptrunner import get_script_run_ctx
+        if get_script_run_ctx() is None:
+            return "unavailable"
+    except Exception:
+        return "unavailable"
+    proc = _start_stdio_mcp_server()
+    if proc is not None and proc.poll() is None:
+        return "running, started by this app"
+    return "unavailable"
 
 # Monogram SVG for assistant avatar
 LOGO_PATH = Path(__file__).parent / "assets" / "logo.png"
@@ -1909,6 +1943,8 @@ with st.sidebar:
         st.rerun()
 
     # Staff approval before booking (Rule 4) stays always ON: rule4_enabled is initialised to True above.
+    _mcp_status = get_stdio_mcp_status()
+    st.caption(f"Desk Server (MCP): {_mcp_status}")
 
 
 
