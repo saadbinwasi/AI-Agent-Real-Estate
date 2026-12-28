@@ -1,0 +1,53 @@
+services:
+  desk-mcp:
+    build: .
+    container_name: desk-mcp
+    command: python desk_server.py --http
+    env_file:
+      - .env
+    environment:
+      - DESK_HOST=0.0.0.0
+      - DESK_PORT=8765
+    ports:
+      - "8765:8765"
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  desk-web:
+    build: .
+    container_name: desk-web
+    command: streamlit run app.py --server.port 8501 --server.address 0.0.0.0
+    env_file:
+      - .env
+    ports:
+      - "8501:8501"
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  desk-admin:
+    build: .
+    container_name: desk-admin
+    command: streamlit run admin.py --server.port 8502 --server.address 0.0.0.0
+    env_file:
+      - .env
+    ports:
+      - "8502:8502"
+    volumes:
+      - .:/app
+    restart: unless-stopped
+
+  desk-slack:
+    build: .
+    container_name: desk-slack
+    command: python slack_bot.py
+    env_file:
+      - .env
+    environment:
+      - DESK_SERVER_URL=http://desk-mcp:8765/mcp
+    depends_on:
+      - desk-mcp
+    volumes:
+      - .:/app
+    restart: unless-stopped
