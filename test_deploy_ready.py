@@ -125,6 +125,27 @@ def main() -> int:
         f"default={slack_bot.DESK_SERVER_URL}",
     )
 
+    # 6. Streamlit Cloud single-URL /admin route & hidden sidebar nav
+    cfg_src = (BASE_DIR / ".streamlit" / "config.toml").read_text(encoding="utf-8")
+    pages_admin = BASE_DIR / "pages" / "admin.py"
+    pages_admin_src = pages_admin.read_text(encoding="utf-8") if pages_admin.is_file() else ""
+    check(
+        ".streamlit/config.toml hides sidebar nav and pages/admin.py delegates to admin.py",
+        "showSidebarNavigation = false" in cfg_src
+        and pages_admin.is_file()
+        and 'os.environ["TZ"] = "Asia/Karachi"' in pages_admin_src
+        and "admin.py" in pages_admin_src,
+    )
+
+    # 7. app.py includes in-container stdio MCP launcher + sidebar status
+    check(
+        "app.py includes stdio desk_server.py launcher and sidebar MCP status",
+        "_start_stdio_mcp_server" in app_src
+        and "desk_server.py" in app_src
+        and "Desk Server (MCP):" in app_src
+        and "running, started by this app" in app_src,
+    )
+
     after_hashes = _snapshot_real_files()
     check(
         "Real CSVs, logs, linked_customers, and chat_logs unchanged by SHA-256",
