@@ -767,6 +767,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Run customer-only Streamable HTTP server on http://127.0.0.1:8765/mcp.",
     )
+    parser.add_argument(
+        "--stdio",
+        action="store_true",
+        help="Run customer-only MCP server over stdio.",
+    )
     return parser.parse_args(argv)
 
 
@@ -774,9 +779,9 @@ def main(argv: Optional[List[str]] = None) -> None:
     load_dotenv()
     args = parse_args(argv)
 
-    if args.http and args.role:
+    if sum(bool(x) for x in (args.http, args.role, args.stdio)) > 1:
         print(
-            "Error: Choose either '--role staff --admin-key <key>' OR '--http', not both.",
+            "Error: Choose only one mode: '--role staff --admin-key <key>', '--http', or '--stdio'.",
             file=sys.stderr,
         )
         sys.exit(1)
@@ -785,6 +790,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         _run_staff_door(args.admin_key)
     elif args.http:
         _run_customer_door()
+    elif args.stdio:
+        create_server(include_staff_tools=False).run(transport="stdio")
     else:
         print(
             "Error: Specify a server mode: '--role staff --admin-key <key>' or '--http'.",
