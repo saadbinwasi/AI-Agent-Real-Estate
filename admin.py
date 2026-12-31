@@ -26,13 +26,16 @@ The "Conversations" tab shows the customer chats saved by app.py in chat_logs/
 
 import base64
 import csv
+import hashlib
 import hmac
 import html as html_lib
 import json
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
@@ -40,11 +43,17 @@ from dotenv import load_dotenv
 
 from agent import (
     BASE_DIR,
+    activate_agent,
+    add_agent,
+    agents_for_area,
+    deactivate_agent_safely,
     ensure_slots,
+    is_agent_active,
     load_agents,
     load_properties,
     load_slots,
     make_property_name,
+    update_agent,
 )
 from chat_log import chat_areas, load_chats
 from followups import (
@@ -53,6 +62,17 @@ from followups import (
     load_visible_followups,
     reject_followup,
 )
+from listings import (
+    add_property_by_agent,
+    approve_listing,
+    find_orphaned_pending_listings,
+    get_listing_gallery_photos,
+    list_property_photo_entries,
+    load_pending_listings,
+    load_pending_listings_for_areas,
+    reject_listing,
+    update_property_by_agent,
+)
 import guards
 
 load_dotenv(BASE_DIR / ".env")
@@ -60,6 +80,8 @@ load_dotenv(BASE_DIR / ".env")
 VIEWINGS_LOG_CSV = BASE_DIR / "viewings_log.csv"
 SEEN_FILE = BASE_DIR / "admin_seen.json"
 CHAT_SEEN_FILE = BASE_DIR / "admin_chats_seen.json"
+AGENT_AUTH_FILE = BASE_DIR / "agent_auth.json"
+OWNER_ACCOUNT = "Owner (Super Admin)"
 CHAT_REFRESH_SECONDS = 5   # the Conversations tab re-reads chat_logs/ this often
 LOGO_PATH = BASE_DIR / "assets" / "logo.png"
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -239,6 +261,10 @@ st.markdown(
     .pill { display: inline-block; padding: 2px 10px; border-radius: 12px; font-size: 0.74rem; font-weight: 700; }
     .pill-ok { background: #EBF5F0; color: #2E7D5B; border: 1px solid #CDE7DB; }
     .pill-booked { background: #F7F1E6; color: #8A6A3B; border: 1px solid #E8DCC3; }
+    .pt-prop-th { font-size: 0.7rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.07em; color: #8C7B65; padding: 4px 2px; white-space: nowrap; }
+    .pt-prop-td { font-size: 0.84rem; color: #1B2430; padding: 2px 2px; line-height: 1.35; }
+    a.pt-prop-link { color: #2E7D5B !important; font-weight: 600; text-decoration: underline; text-underline-offset: 3px; font-size: 0.84rem; }
+    .pt-prop-hr { border: none; border-top: 1px solid #F0F2F5; margin: 4px 0; }
 
     /* ---------- Notifications ---------- */
     .notif { display: flex; gap: 12px; align-items: flex-start; padding: 11px 14px; border: 1px solid #E3E7ED; border-radius: 12px; margin-bottom: 8px; background: #FFFFFF; }
@@ -355,6 +381,61 @@ def hours_count(sched: str) -> int:
 def env_key(agent_name: str) -> str:
     """Hamza -> ADMIN_PASS_HAMZA"""
     return "ADMIN_PASS_" + re.sub(r"[^A-Z0-9]+", "_", agent_name.strip().upper())
+
+
+def _get_owner_password() -> str:
+    return (os.getenv("SUPER_ADMIN_PASS") or os.getenv("ADMIN_PASS_OWNER") or "").strip()
+
+
+def _load_agent_auth() -> Dict[str, Dict[str, str]]:
+    if not AGENT_AUTH_FILE.exists():
+        return {}
+    try:
+        data = json.loads(AGENT_AUTH_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_agent_password(agent_name: str, password: str) -> None:
+    clean_name = agent_name.strip().lower()
+    if not clean_name or not password:
+        return
+    auth = _load_agent_auth()
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+    auth[clean_name] = {"salt": salt, "hash": digest}
+    AGENT_AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
+
+
+def _verify_agent_password(
+    agent_name: str,
+    password: str,
+    agent_row: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, str]:
+    """Verify active agent password: env ADMIN_PASS_<AGENT> first, then agent_auth.json fallback."""
+    if agent_row is not None and not is_agent_active(agent_row):
+        return False, "This agent account is currently deactivated. Contact the Super Admin."
+
+    expected = os.getenv(env_key(agent_name), "")
+    if expected:
+        if hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+            return True, ""
+        return False, "Wrong password. Please try again."
+
+    rec = _load_agent_auth().get(agent_name.strip().lower())
+    if isinstance(rec, dict) and rec.get("salt") and rec.get("hash"):
+        cand = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            str(rec["salt"]).encode("utf-8"),
+            120_000,
+        ).hex()
+        if hmac.compare_digest(cand.encode("utf-8"), str(rec["hash"]).encode("utf-8")):
+            return True, ""
+        return False, "Wrong password. Please try again."
+
+    return False, f"No password is set for {agent_name} yet. Add {env_key(agent_name)} to the .env file."
 
 
 def covers(areas_text: str, prop_area: str) -> bool:
@@ -785,7 +866,8 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
             unsafe_allow_html=True,
         )
         with st.form("login_form"):
-            name = st.selectbox("Agent", [a["agent_name"].strip() for a in agents])
+            options = [OWNER_ACCOUNT] + [a["agent_name"].strip() for a in agents]
+            name = st.selectbox("Account", options)
             password = st.text_input("Password", type="password")
             go = st.form_submit_button("Sign in", type="primary", use_container_width=True)
 
@@ -795,15 +877,39 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
             if locked_until > now:
                 st.error(f"Too many wrong attempts. Please wait {int(locked_until - now) + 1} seconds.")
                 return
-            expected = os.getenv(env_key(name), "")
-            if not expected:
-                st.error(f"No password is set for {name} yet. Add {env_key(name)} to the .env file.")
-            elif hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+
+            if name == OWNER_ACCOUNT:
+                owner_pass = _get_owner_password()
+                if not owner_pass:
+                    st.error("No Super Admin password is set. Add SUPER_ADMIN_PASS or ADMIN_PASS_OWNER to .env / Secrets.")
+                    return
+                if hmac.compare_digest(password.encode("utf-8"), owner_pass.encode("utf-8")):
+                    st.session_state.admin_agent = OWNER_ACCOUNT
+                    st.session_state.fail_count = 0
+                    st.rerun()
+                else:
+                    fails = st.session_state.get("fail_count", 0) + 1
+                    st.session_state.fail_count = fails
+                    if fails >= MAX_FAILS:
+                        st.session_state.lock_until = now + LOCK_SECONDS
+                        st.session_state.fail_count = 0
+                        st.error(f"Too many wrong attempts. Sign-in is locked for {LOCK_SECONDS} seconds.")
+                    else:
+                        st.error("Wrong password. Please try again.")
+                return
+
+            agent_row = next((a for a in agents if a["agent_name"].strip() == name), None)
+            ok, err_msg = _verify_agent_password(name, password, agent_row)
+            if ok:
                 st.session_state.admin_agent = name
                 st.session_state.pop("sel_chat", None)
                 st.session_state.pop("sel_followup", None)
                 st.session_state.fail_count = 0
                 st.rerun()
+            elif agent_row is not None and not is_agent_active(agent_row):
+                st.error(err_msg)
+            elif "No password is set" in err_msg:
+                st.error(err_msg)
             else:
                 fails = st.session_state.get("fail_count", 0) + 1
                 st.session_state.fail_count = fails
@@ -812,12 +918,233 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
                     st.session_state.fail_count = 0
                     st.error(f"Too many wrong attempts. Sign-in is locked for {LOCK_SECONDS} seconds.")
                 else:
-                    st.error("Wrong password. Please try again.")
+                    st.error(err_msg)
 
 
 # ==============================================================================
 # Dashboard
 # ==============================================================================
+
+def _clear_edit_prop_dialog() -> None:
+    """Close Edit Property dialog and clear all property-edit widget state so stale values never leak."""
+    st.session_state.pop("active_edit_prop_dialog", None)
+    for k in list(st.session_state.keys()):
+        if k.startswith(("edit_price_", "edit_beds_", "edit_baths_", "edit_size_", "edit_rem_")):
+            st.session_state.pop(k, None)
+        elif k.startswith("edit_upload_ver_"):
+            st.session_state[k] = int(st.session_state.get(k, 0)) + 1
+
+
+def _clear_add_prop_dialog() -> None:
+    """Close Add Property dialog and clear add-form state + submit token so dismissed/completed drafts never leak."""
+    st.session_state.pop("active_add_prop_dialog", None)
+    for k in (
+        "add_prop_submit_token",
+        "add_prop_listing",
+        "add_prop_type",
+        "add_prop_area",
+        "add_prop_price",
+        "add_prop_size",
+        "add_prop_beds",
+        "add_prop_baths",
+    ):
+        st.session_state.pop(k, None)
+    st.session_state["add_upload_ver"] = int(st.session_state.get("add_upload_ver", 0)) + 1
+
+
+@st.dialog("Add Property", width="large", dismissible=True, on_dismiss=_clear_add_prop_dialog)
+def _render_add_property_dialog(agent_name: str, areas: List[str]) -> None:
+    """Render large modal form for an active agent to publish a new property directly in their areas."""
+    if not areas:
+        _clear_add_prop_dialog()
+        st.error("No assigned areas found for your account.")
+        return
+
+    st.markdown(
+        '<div class="booking-card">'
+        '<div class="booking-top">'
+        f'<span class="booking-name">Publish New Property</span>'
+        f'<span class="booking-prop">Agent: {esc(agent_name)}</span></div>'
+        '<div class="booking-meta">Published immediately as Available with a unique Property ID. '
+        'Only your assigned areas are selectable.</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        listing_val = st.selectbox(
+            "Listing *",
+            ["rent", "sale"],
+            format_func=lambda x: x.title(),
+            key="add_prop_listing",
+        )
+        area_val = st.selectbox("Area *", areas, key="add_prop_area")
+        st.text_input("Price (PKR) *", key="add_prop_price")
+        st.text_input("Bedrooms (0+ for plots)", key="add_prop_beds")
+    with c2:
+        type_val = st.selectbox(
+            "Property Type *",
+            ["flat", "house", "portion", "plot"],
+            format_func=lambda x: x.title(),
+            key="add_prop_type",
+        )
+        st.text_input("Size (sq ft) *", key="add_prop_size")
+        bath_hint = "0+ allowed for plots" if str(type_val).lower() == "plot" else "1+ required"
+        st.text_input(f"Bathrooms ({bath_hint}) *", key="add_prop_baths")
+
+    add_up_ver = int(st.session_state.get("add_upload_ver", 0))
+    uploaded_photos = st.file_uploader(
+        "Photos (optional, JPG/PNG only, max 5 MB each, up to 6 total)",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key=f"add_prop_upload_{add_up_ver}",
+    )
+
+    pub_col, close_col, _ = st.columns([1.6, 1.1, 4.3])
+    with pub_col:
+        if st.button("Publish Property", type="primary", key="add_prop_submit_btn", use_container_width=True):
+            if not st.session_state.get("add_prop_submit_token"):
+                st.session_state["add_prop_submit_token"] = secrets.token_hex(8)
+            new_items = [
+                {"name": up_f.name, "data": up_f.getvalue()}
+                for up_f in (uploaded_photos or [])
+            ]
+            res = add_property_by_agent(
+                agent_name=agent_name,
+                listing=listing_val,
+                prop_type=type_val,
+                area=area_val,
+                price_pkr=st.session_state.get("add_prop_price", ""),
+                size_sqft=st.session_state.get("add_prop_size", ""),
+                bedrooms=st.session_state.get("add_prop_beds", ""),
+                bathrooms=st.session_state.get("add_prop_baths", ""),
+                photos=new_items,
+                submit_token=st.session_state.get("add_prop_submit_token"),
+            )
+            if res.get("status") == "success":
+                _clear_add_prop_dialog()
+                st.session_state["agent_prop_edit_notice"] = res.get("message", "Property published.")
+                st.rerun()
+            else:
+                st.error(res.get("message", "Could not publish property."))
+    with close_col:
+        if st.button("Close", key="add_prop_close_btn", use_container_width=True):
+            _clear_add_prop_dialog()
+            st.rerun()
+
+
+@st.dialog("Edit Property", width="large", dismissible=True, on_dismiss=_clear_edit_prop_dialog)
+def _render_edit_property_dialog(agent_name: str, my_props: List[Dict[str, Any]]) -> None:
+    """Render large modal editor for an area-scoped property with safe save/error state handling."""
+    dlg = st.session_state.get("active_edit_prop_dialog")
+    active_pid = str((dlg or {}).get("property_id", "")).strip()
+    edit_prop = next(
+        (p for p in my_props if str(p.get("property_id", "")).strip() == active_pid),
+        None,
+    )
+    if edit_prop is None:
+        _clear_edit_prop_dialog()
+        st.error("Property not found in your assigned areas.")
+        return
+
+    epid = str(edit_prop["property_id"]).strip()
+    ro_area = str(edit_prop.get("area", ""))
+    ro_type = str(edit_prop.get("type", "")).strip().lower()
+    ro_listing = str(edit_prop.get("listing", "")).strip().lower()
+    ro_status = str(edit_prop.get("status", "")).strip().lower()
+
+    st.markdown(
+        '<div class="booking-card">'
+        '<div class="booking-top">'
+        f'<span class="booking-name">Editing Property #{esc(epid)}</span>'
+        f'<span class="booking-prop">{esc(ro_listing.title())} &middot; {esc(ro_status.title())}</span></div>'
+        f'<div class="booking-meta">Read-only: ID #{esc(epid)} &middot; Area: {esc(ro_area)} &middot; '
+        f'Type: {esc(ro_type.title())} &middot; Listing: {esc(ro_listing.title())}</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    price_key = f"edit_price_{epid}"
+    beds_key = f"edit_beds_{epid}"
+    baths_key = f"edit_baths_{epid}"
+    size_key = f"edit_size_{epid}"
+    if price_key not in st.session_state:
+        st.session_state[price_key] = str(edit_prop.get("price_pkr", "") or "")
+    if beds_key not in st.session_state:
+        st.session_state[beds_key] = str(edit_prop.get("bedrooms", "") if edit_prop.get("bedrooms", "") is not None else "")
+    if baths_key not in st.session_state:
+        raw_bath = edit_prop.get("bathrooms", "")
+        st.session_state[baths_key] = "" if raw_bath in (None, "") else str(raw_bath)
+    if size_key not in st.session_state:
+        raw_size = edit_prop.get("size_sqft", "")
+        st.session_state[size_key] = "" if raw_size in (None, "") else str(raw_size)
+
+    f1, f2 = st.columns(2)
+    with f1:
+        st.text_input("Price (PKR) *", key=price_key)
+        bath_help = "Optional if currently blank; 0 allowed for plots" if ro_type == "plot" else "Optional if currently blank; 1+ when entered"
+        st.text_input(f"Bathrooms ({bath_help})", key=baths_key)
+    with f2:
+        bed_label = "Bedrooms (0+ for plots)" if ro_type == "plot" else "Bedrooms (1+)"
+        st.text_input(bed_label, key=beds_key)
+        st.text_input("Size (sq ft, optional if currently blank)", key=size_key)
+
+    photo_entries = list_property_photo_entries(edit_prop)
+    if photo_entries:
+        st.markdown("**Current Photos** (check any photo to remove)")
+        p_cols = st.columns(min(3, len(photo_entries)))
+        for idx_p, p_entry in enumerate(photo_entries):
+            with p_cols[idx_p % 3]:
+                st.image(p_entry["thumb_path"], use_container_width=True)
+                st.checkbox(
+                    f"Remove {p_entry['filename']}",
+                    key=f"edit_rem_{epid}_{p_entry['filename']}",
+                )
+    else:
+        st.caption("No saved photos yet for this property.")
+
+    up_ver = int(st.session_state.get(f"edit_upload_ver_{epid}", 0))
+    uploaded_photos = st.file_uploader(
+        "Add photos (JPG/PNG only, max 5 MB each, up to 6 total)",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key=f"edit_upload_{epid}_{up_ver}",
+    )
+
+    save_col, cancel_col, _ = st.columns([1.5, 1.1, 4.4])
+    with save_col:
+        if st.button("Save Changes", type="primary", key=f"edit_save_{epid}", use_container_width=True):
+            rem_names = [
+                p_entry["filename"]
+                for p_entry in photo_entries
+                if st.session_state.get(f"edit_rem_{epid}_{p_entry['filename']}", False)
+            ]
+            new_items = [
+                {"name": up_f.name, "data": up_f.getvalue()}
+                for up_f in (uploaded_photos or [])
+            ]
+            res = update_property_by_agent(
+                agent_name=agent_name,
+                property_id=epid,
+                price_pkr=st.session_state.get(price_key, ""),
+                bedrooms=st.session_state.get(beds_key, ""),
+                bathrooms=st.session_state.get(baths_key, ""),
+                size_sqft=st.session_state.get(size_key, ""),
+                new_photos=new_items,
+                remove_photo_names=rem_names,
+            )
+            if res.get("status") == "success":
+                _clear_edit_prop_dialog()
+                st.session_state["agent_prop_edit_notice"] = res.get("message", f"Updated Property #{epid}.")
+                st.rerun()
+            else:
+                st.error(res.get("message", "Could not update property."))
+    with cancel_col:
+        if st.button("Close", key=f"edit_close_{epid}", use_container_width=True):
+            _clear_edit_prop_dialog()
+            st.rerun()
+
 
 def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
     me = next((a for a in agents if a["agent_name"].strip() == agent_name), None)
@@ -931,11 +1258,29 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
         unsafe_allow_html=True,
     )
 
+    agent_pending = load_pending_listings_for_areas(me["areas"], status="pending", include_owner=True)
+
     notif_label = f"Notifications ({len(unread)})" if unread else "Notifications"
     chat_label = f"Conversations ({new_chats} new)" if new_chats else "Conversations"
     fu_label = f"Follow-ups ({pending_followups})"
-    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_notif = st.tabs(
-        ["Upcoming bookings", chat_label, fu_label, "Slots", "Weekly schedule", f"My properties ({len(my_props)})", notif_label]
+    pending_label = f"Pending Listings ({len(agent_pending)})"
+
+    if st.session_state.get("agent_listing_notice"):
+        st.success(st.session_state.pop("agent_listing_notice"))
+    if st.session_state.get("agent_prop_edit_notice"):
+        st.success(st.session_state.pop("agent_prop_edit_notice"))
+
+    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_pending_agent, tab_notif = st.tabs(
+        [
+            "Upcoming bookings",
+            chat_label,
+            fu_label,
+            "Slots",
+            "Weekly schedule",
+            f"My properties ({len(my_props)})",
+            pending_label,
+            notif_label,
+        ]
     )
 
     # ---------- Tab: customer conversations ----------
@@ -1029,10 +1374,18 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 
     # ---------- Tab: properties in my areas ----------
     with tab_props:
-        st.markdown(
-            f'<div class="section-note">Only properties in your areas: {esc(", ".join(areas))}.</div>',
-            unsafe_allow_html=True,
-        )
+        hdr_l, hdr_r = st.columns([3.5, 1.3], vertical_alignment="center")
+        with hdr_l:
+            st.markdown(
+                f'<div class="section-note">Only properties in your areas: {esc(", ".join(areas))}.</div>',
+                unsafe_allow_html=True,
+            )
+        with hdr_r:
+            if st.button("Add Property", type="primary", key=f"agent_open_add_{agent_name}", use_container_width=True):
+                _clear_edit_prop_dialog()
+                _clear_add_prop_dialog()
+                st.session_state["add_prop_submit_token"] = secrets.token_hex(8)
+                st.session_state["active_add_prop_dialog"] = True
         view = st.radio("Show", ["All", "Available", "Booked"], horizontal=True, label_visibility="collapsed")
         shown = [
             p for p in my_props
@@ -1051,35 +1404,60 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
                     k = str(s.get("property_id", "")).strip()
                     viewing_counts[k] = viewing_counts.get(k, 0) + 1
 
-            rows = []
-            for p in shown:
-                price = p.get("price_pkr")
-                if isinstance(price, int):
-                    price_txt = f"PKR {price:,}" + (" / month" if p["listing"] == "rent" else "")
-                else:
-                    price_txt = str(price)
-                pill_class = "pill-ok" if p["status"] == "available" else "pill-booked"
-                url = str(p.get("listing_url", "")).strip()
-                link = (
-                    f'<a href="{esc(url, quote=True)}" target="_blank" rel="noopener noreferrer">Open</a>'
-                    if url.lower().startswith(("http://", "https://")) else "-"
-                )
-                pid = str(p["property_id"]).strip()
-                rows.append(
-                    "<tr>"
-                    f"<td><b>{esc(pid)}</b></td><td>{esc(str(p['area']))}</td>"
-                    f"<td>{esc(str(p['type']).title())}</td><td>{esc(str(p['bedrooms']))}</td>"
-                    f"<td>{esc(str(p['listing']).title())}</td><td>{esc(price_txt)}</td>"
-                    f'<td><span class="pill {pill_class}">{esc(str(p["status"]).title())}</span></td>'
-                    f"<td>{viewing_counts.get(pid, 0)}</td><td>{link}</td></tr>"
-                )
-            st.markdown(
-                '<div class="pt-table-wrap"><table class="pt-table"><thead><tr>'
-                "<th>ID</th><th>Area</th><th>Type</th><th>Beds</th><th>Listing</th>"
-                "<th>Price</th><th>Status</th><th>Viewings</th><th>Link</th>"
-                "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>",
-                unsafe_allow_html=True,
-            )
+            col_widths = [0.65, 1.85, 0.9, 0.65, 0.85, 1.65, 1.05, 0.85, 0.75, 0.95]
+            headers = ["ID", "Area", "Type", "Beds", "Listing", "Price", "Status", "Viewings", "Link", "Edit"]
+            with st.container(border=True):
+                h_cols = st.columns(col_widths, vertical_alignment="center")
+                for h_col, h_label in zip(h_cols, headers):
+                    with h_col:
+                        st.markdown(f'<div class="pt-prop-th">{h_label}</div>', unsafe_allow_html=True)
+                st.markdown('<hr class="pt-prop-hr">', unsafe_allow_html=True)
+
+                for row_idx, p in enumerate(shown):
+                    price = p.get("price_pkr")
+                    if isinstance(price, int):
+                        price_txt = f"PKR {price:,}" + (" / month" if p["listing"] == "rent" else "")
+                    else:
+                        price_txt = str(price)
+                    pill_class = "pill-ok" if p["status"] == "available" else "pill-booked"
+                    url = str(p.get("listing_url", "")).strip()
+                    link_html = (
+                        f'<a class="pt-prop-link" href="{esc(url, quote=True)}" target="_blank" rel="noopener noreferrer">Open</a>'
+                        if url.lower().startswith(("http://", "https://"))
+                        else '<span class="pt-prop-td">-</span>'
+                    )
+                    pid = str(p["property_id"]).strip()
+
+                    r_cols = st.columns(col_widths, vertical_alignment="center")
+                    with r_cols[0]:
+                        st.markdown(f'<div class="pt-prop-td"><b>{esc(pid)}</b></div>', unsafe_allow_html=True)
+                    with r_cols[1]:
+                        st.markdown(f'<div class="pt-prop-td">{esc(str(p["area"]))}</div>', unsafe_allow_html=True)
+                    with r_cols[2]:
+                        st.markdown(f'<div class="pt-prop-td">{esc(str(p["type"]).title())}</div>', unsafe_allow_html=True)
+                    with r_cols[3]:
+                        st.markdown(f'<div class="pt-prop-td">{esc(str(p["bedrooms"]))}</div>', unsafe_allow_html=True)
+                    with r_cols[4]:
+                        st.markdown(f'<div class="pt-prop-td">{esc(str(p["listing"]).title())}</div>', unsafe_allow_html=True)
+                    with r_cols[5]:
+                        st.markdown(f'<div class="pt-prop-td">{esc(price_txt)}</div>', unsafe_allow_html=True)
+                    with r_cols[6]:
+                        st.markdown(f'<span class="pill {pill_class}">{esc(str(p["status"]).title())}</span>', unsafe_allow_html=True)
+                    with r_cols[7]:
+                        st.markdown(f'<div class="pt-prop-td">{viewing_counts.get(pid, 0)}</div>', unsafe_allow_html=True)
+                    with r_cols[8]:
+                        st.markdown(link_html, unsafe_allow_html=True)
+                    with r_cols[9]:
+                        if st.button("Edit", key=f"row_edit_{agent_name}_{pid}", use_container_width=True):
+                            _clear_add_prop_dialog()
+                            _clear_edit_prop_dialog()
+                            st.session_state["active_edit_prop_dialog"] = {
+                                "property_id": pid,
+                                "agent_name": agent_name,
+                            }
+
+                    if row_idx < len(shown) - 1:
+                        st.markdown('<hr class="pt-prop-hr">', unsafe_allow_html=True)
 
     # ---------- Tab: notifications ----------
     with tab_notif:
@@ -1112,6 +1490,348 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
                 unsafe_allow_html=True,
             )
 
+    with tab_pending_agent:
+        _render_pending_listing_cards(
+            agent_pending,
+            allowed_areas=me["areas"],
+            key_prefix=f"ag_{agent_name}",
+            notice_session_key="agent_listing_notice",
+            show_no_active_agent_warnings=False,
+        )
+
+    if st.session_state.get("active_edit_prop_dialog"):
+        _render_edit_property_dialog(agent_name, my_props)
+    elif st.session_state.get("active_add_prop_dialog"):
+        _render_add_property_dialog(agent_name, areas)
+
+
+def _render_pending_listing_cards(
+    pending_items: List[Dict[str, Any]],
+    *,
+    allowed_areas: Optional[str],
+    key_prefix: str,
+    notice_session_key: str,
+    show_no_active_agent_warnings: bool = False,
+) -> None:
+    """Shared Prime Time pending listing review cards for Super Admin and area-scoped agents."""
+    if not pending_items:
+        empty_box("No pending property listings awaiting review.")
+        return
+
+    for item in pending_items:
+        lid = str(item.get("listing_id", "")).strip()
+        area_txt = str(item.get("area", "")).strip()
+        ptype_txt = str(item.get("type", "")).strip().title()
+        list_txt = str(item.get("listing", "")).strip().upper()
+        try:
+            price_fmt = f"PKR {int(str(item.get('price_pkr', '0')).strip()):,}"
+        except ValueError:
+            price_fmt = f"PKR {item.get('price_pkr', '')}"
+        if str(item.get("listing", "")).strip().lower() == "rent":
+            price_fmt += " / month"
+        size_txt = str(item.get("size_sqft", "")).strip()
+        beds_txt = str(item.get("bedrooms", "")).strip()
+        baths_txt = str(item.get("bathrooms", "")).strip()
+        owner_name_txt = str(item.get("owner_name", "")).strip() or "Unknown"
+        owner_phone_txt = str(item.get("owner_phone", "")).strip() or "Unknown"
+        created_txt = str(item.get("created_at", "")).strip()
+        no_agent_covering = show_no_active_agent_warnings and not agents_for_area(area_txt)
+        badge_html = (
+            '<span style="background:#FEE2E2;color:#991B1B;border:1px solid #FCA5A5;'
+            'font-size:0.74rem;font-weight:700;padding:2px 8px;border-radius:999px;">No active agent</span>'
+            if no_agent_covering
+            else ""
+        )
+
+        with st.container(border=True):
+            st.markdown(
+                f'<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;align-items:center;">'
+                f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">'
+                f'<span style="font-family:Cormorant Garamond,Georgia,serif;font-size:1.3rem;font-weight:700;color:#0F2A4A;">'
+                f'{esc(lid)} &middot; {esc(area_txt)} ({esc(ptype_txt)} &middot; {esc(list_txt)})</span>'
+                f'{badge_html}</div>'
+                f'<div style="font-weight:700;color:#0F2A4A;">{esc(price_fmt)}</div>'
+                f'</div>'
+                f'<div style="color:#1B2430;font-size:0.9rem;margin-bottom:6px;">'
+                f'Size: <b>{esc(size_txt)} sq ft</b> &middot; '
+                f'Bedrooms: <b>{esc(beds_txt)}</b> &middot; '
+                f'Bathrooms: <b>{esc(baths_txt)}</b> &middot; '
+                f'Submitted: {esc(created_txt)}'
+                f'</div>'
+                f'<div style="padding:8px 12px;background:#F7F4EE;border:1px solid #E3E7ED;border-radius:8px;'
+                f'font-size:0.88rem;margin-bottom:10px;">'
+                f'<b>Owner Contact:</b> {esc(owner_name_txt)} &middot; {esc(owner_phone_txt)}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+            if no_agent_covering:
+                st.warning(
+                    f"No active agent currently covers {area_txt}. "
+                    "If approved now, viewings cannot be booked until an active agent covers this area."
+                )
+
+            gallery_imgs = [p for p in get_listing_gallery_photos(lid) if Path(p).is_file()]
+            if gallery_imgs:
+                for row_start in range(0, len(gallery_imgs), 3):
+                    chunk = gallery_imgs[row_start: row_start + 3]
+                    p_cols = st.columns(len(chunk))
+                    for p_col, p_path in zip(p_cols, chunk):
+                        with p_col:
+                            st.image(p_path, use_container_width=True)
+            else:
+                st.caption("No uploaded photos found on disk.")
+
+            a_col, r_col, _ = st.columns([1.3, 1.3, 4])
+            with a_col:
+                if st.button("Approve", key=f"{key_prefix}_approve_listing_{lid}", type="primary", use_container_width=True):
+                    res = approve_listing(lid, allowed_areas=allowed_areas)
+                    if res.get("status") == "success":
+                        st.session_state[notice_session_key] = res.get("message", f"Approved {lid}.")
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not approve listing."))
+            with r_col:
+                if st.button("Reject", key=f"{key_prefix}_reject_listing_{lid}", type="secondary", use_container_width=True):
+                    res = reject_listing(lid, allowed_areas=allowed_areas)
+                    if res.get("status") == "success":
+                        st.session_state[notice_session_key] = res.get("message", f"Rejected {lid}.")
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not reject listing."))
+
+
+# ==============================================================================
+# Super Admin Panel (Owner only)
+# ==============================================================================
+
+def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
+    now = datetime.now()
+    today_str = now.date().strftime("%Y-%m-%d")
+
+    try:
+        ensure_slots(14)
+    except Exception:
+        pass
+
+    all_slots = load_slots()
+    props_all = load_properties()
+    active_names_lower = {a["agent_name"].strip().lower() for a in agents if is_agent_active(a)}
+
+    upcoming_count = sum(
+        1 for s in all_slots
+        if str(s.get("status", "")).strip().lower() == "booked"
+        and (dt := slot_datetime(s)) is not None
+        and dt > now
+    )
+
+    free_today_all = sum(
+        1 for s in all_slots
+        if s.get("date", "").strip() == today_str
+        and str(s.get("status", "")).strip().lower() == "free"
+        and s.get("agent_name", "").strip().lower() in active_names_lower
+    )
+    avail_props = sum(1 for p in props_all if str(p.get("status", "")).strip().lower() == "available")
+    active_count = sum(1 for a in agents if is_agent_active(a))
+
+    # Hero card matching admin.py Navy/Gold/Ivory theme
+    logo = f'<div class="hero-logo-wrap"><img src="{LOGO_URI}"></div>' if LOGO_URI else ""
+    st.markdown(
+        '<div class="hero-card"><div class="hero-main">'
+        f'{logo}<div class="hero-left">'
+        '<div class="hero-eyebrow">Prime Time Properties &middot; Owner Console</div>'
+        '<div class="hero-title">Super Admin Panel</div>'
+        '<div class="hero-gold-line"></div>'
+        '<div class="hero-chips"><span class="lang-chip">Owner Access</span>'
+        '<span class="lang-chip">Agency Overview</span></div>'
+        '</div></div>'
+        '<div class="hero-right">'
+        f'<span class="ready-pill"><span class="ready-dot"></span>{active_count} Active Agents</span>'
+        '</div></div>',
+        unsafe_allow_html=True,
+    )
+
+    c1, c2, _ = st.columns([1.2, 1.2, 6])
+    with c1:
+        if st.button("Refresh", use_container_width=True):
+            st.rerun()
+    with c2:
+        if st.button("Log out", use_container_width=True):
+            st.session_state.pop("admin_agent", None)
+            st.rerun()
+
+    # ---------- Top 4 KPI Stat Cards ----------
+    def _sa_stat(label: str, value: Any, sub: str) -> str:
+        return (
+            f'<div class="stat-card"><div class="stat-label">{esc(label)}</div>'
+            f'<div class="stat-value">{esc(str(value))}</div><div class="stat-sub">{esc(sub)}</div></div>'
+        )
+
+    st.markdown(
+        '<div class="stat-grid">'
+        + _sa_stat("Total Agents", f"{active_count}/{len(agents)}", "active / total agents")
+        + _sa_stat("Upcoming Bookings", upcoming_count, "agency-wide viewings")
+        + _sa_stat("Available Properties", f"{avail_props}/{len(props_all)}", "ready for viewings")
+        + _sa_stat("Free Slots Today", free_today_all, "across active agents")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    if st.session_state.get("super_admin_notice"):
+        st.success(st.session_state.pop("super_admin_notice"))
+    if st.session_state.get("super_admin_reassigned"):
+        reassigned = st.session_state.pop("super_admin_reassigned")
+        lines = [
+            f"- {r['customer_name']}, Property {r['property_id']}, {r['viewing_time']}: "
+            f"{r['old_agent']} -> {r['new_agent']}. Please inform the customer."
+            for r in reassigned
+        ]
+        st.warning("Reassigned upcoming bookings (please inform customers):\n" + "\n".join(lines))
+    if st.session_state.get("super_admin_pending_orphan_notice"):
+        orphan_info = st.session_state.pop("super_admin_pending_orphan_notice")
+        ag = orphan_info.get("agent", "")
+        orphan_items = orphan_info.get("items") or []
+        orphan_lines = [f"- {it['listing_id']} ({it['area']})" for it in orphan_items]
+        st.warning(
+            f"{ag} ki {len(orphan_items)} pending listings hain. "
+            "Aap Pending Listings tab se approve ya reject kar sakte hain.\n"
+            + "\n".join(orphan_lines)
+        )
+    if st.session_state.get("super_admin_secret_snippet"):
+        snippet = st.session_state.pop("super_admin_secret_snippet")
+        st.info("Add this to `.env` / Streamlit Secrets so the new agent's password persists across redeploys:")
+        st.code(snippet, language="toml")
+
+    pending_listings = load_pending_listings(status="pending", include_owner=True)
+
+    tab_overview, tab_add, tab_edit, tab_status, tab_pending = st.tabs(
+        [
+            "All Agents Overview",
+            "Add New Agent",
+            "Edit Agent Details",
+            "Activate / Deactivate",
+            f"Pending Listings ({len(pending_listings)})",
+        ]
+    )
+
+    with tab_overview:
+        overview_rows = []
+        for a in agents:
+            row = {
+                "Agent Name": a.get("agent_name", "").strip(),
+                "Status": "Active" if is_agent_active(a) else "Inactive",
+                "Areas": a.get("areas", "").strip(),
+            }
+            for d in DAYS:
+                row[d] = a.get(d, "off").strip() or "off"
+            overview_rows.append(row)
+        st.dataframe(overview_rows, use_container_width=True, hide_index=True)
+
+    with tab_add:
+        with st.form("add_agent_form"):
+            new_name = st.text_input("Agent Name", placeholder="e.g. Bilal")
+            new_areas = st.text_input("Areas (semicolon-separated)", placeholder="e.g. Clifton;DHA Phase 6")
+            cols = st.columns(7)
+            new_sched = {}
+            for idx, d in enumerate(DAYS):
+                default_val = "off" if d == "Sun" else "10:00-19:00"
+                new_sched[d] = cols[idx].text_input(d, value=default_val, key=f"add_sched_{d}")
+            new_pass = st.text_input("Initial Password", type="password")
+            add_go = st.form_submit_button("Add Agent", type="primary")
+
+        if add_go:
+            if not new_pass.strip():
+                st.error("Initial Password is required for a new agent.")
+            else:
+                res = add_agent(new_name, new_areas, new_sched, active=True)
+                if res["status"] != "success":
+                    st.error(res["message"])
+                else:
+                    _save_agent_password(new_name, new_pass.strip())
+                    st.session_state["super_admin_notice"] = f"Agent '{new_name.strip()}' added successfully."
+                    st.session_state["super_admin_secret_snippet"] = f'{env_key(new_name)} = "{new_pass.strip()}"'
+                    st.rerun()
+
+    with tab_edit:
+        if not agents:
+            empty_box("No agents found in agents.csv.")
+        else:
+            agent_names = [a["agent_name"].strip() for a in agents]
+            sel_edit = st.selectbox("Select Agent to Edit", agent_names, key="edit_agent_select")
+            cur_row = next(a for a in agents if a["agent_name"].strip() == sel_edit)
+            with st.form(f"edit_agent_form_{sel_edit}"):
+                edit_areas = st.text_input("Areas (semicolon-separated)", value=cur_row.get("areas", ""))
+                cols = st.columns(7)
+                edit_sched = {}
+                for idx, d in enumerate(DAYS):
+                    edit_sched[d] = cols[idx].text_input(
+                        d,
+                        value=cur_row.get(d, "off") or "off",
+                        key=f"edit_{sel_edit}_{d}",
+                    )
+                edit_go = st.form_submit_button("Save Changes", type="primary")
+
+            if edit_go:
+                res = update_agent(sel_edit, edit_areas, edit_sched)
+                if res["status"] != "success":
+                    st.error(res["message"])
+                else:
+                    st.session_state["super_admin_notice"] = f"Updated details for '{sel_edit}'."
+                    st.rerun()
+
+    with tab_status:
+        if not agents:
+            empty_box("No agents found in agents.csv.")
+        else:
+            agent_names = [a["agent_name"].strip() for a in agents]
+            sel_status = st.selectbox("Select Agent", agent_names, key="status_agent_select")
+            sel_row = next(a for a in agents if a["agent_name"].strip() == sel_status)
+            currently_active = is_agent_active(sel_row)
+            st.write(f"Current status: **{'Active' if currently_active else 'Inactive'}**")
+
+            if currently_active:
+                if st.button(f"Deactivate {sel_status}", type="primary"):
+                    res = deactivate_agent_safely(sel_status)
+                    if res["status"] == "blocked":
+                        st.error(res["message"])
+                        for u in res.get("unassigned", []):
+                            st.write(
+                                f"- {u['customer_name']} | Property {u['property_id']} | {u['viewing_time']}"
+                            )
+                    elif res["status"] == "success":
+                        st.session_state["super_admin_notice"] = f"Agent '{sel_status}' deactivated."
+                        if res.get("reassigned"):
+                            st.session_state["super_admin_reassigned"] = res["reassigned"]
+                        orphans = find_orphaned_pending_listings(sel_row.get("areas", ""))
+                        if orphans:
+                            st.session_state["super_admin_pending_orphan_notice"] = {
+                                "agent": sel_status,
+                                "items": [
+                                    {"listing_id": str(o.get("listing_id", "")), "area": str(o.get("area", ""))}
+                                    for o in orphans
+                                ],
+                            }
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not deactivate agent."))
+            else:
+                if st.button(f"Reactivate {sel_status}", type="primary"):
+                    res = activate_agent(sel_status)
+                    if res["status"] == "success":
+                        st.session_state["super_admin_notice"] = f"Agent '{sel_status}' reactivated."
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not reactivate agent."))
+
+    with tab_pending:
+        _render_pending_listing_cards(
+            pending_listings,
+            allowed_areas=None,
+            key_prefix="sa",
+            notice_session_key="super_admin_notice",
+            show_no_active_agent_warnings=True,
+        )
+
 
 # ==============================================================================
 # Entry
@@ -1123,7 +1843,15 @@ except Exception as exc:
     st.error(f"Could not read agents.csv: {exc}")
     st.stop()
 
-if st.session_state.get("admin_agent"):
-    render_dashboard(st.session_state["admin_agent"], AGENTS)
+current_user = st.session_state.get("admin_agent")
+if current_user == OWNER_ACCOUNT:
+    render_super_admin_panel(AGENTS)
+elif current_user:
+    cur_row = next((a for a in AGENTS if a["agent_name"].strip() == current_user), None)
+    if cur_row is None or not is_agent_active(cur_row):
+        st.session_state.pop("admin_agent", None)
+        render_login(AGENTS)
+    else:
+        render_dashboard(current_user, AGENTS)
 else:
     render_login(AGENTS)

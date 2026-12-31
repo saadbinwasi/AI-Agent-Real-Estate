@@ -9,6 +9,7 @@ This file holds ONLY:
 """
 
 import csv
+import re
 import secrets
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -73,7 +74,12 @@ def format_viewing_time(dt: datetime) -> str:
 
 def make_property_name(prop: Dict[str, Any]) -> str:
     """Readable property name built from properties.csv, e.g. 'DHA Phase 6 - 2 Bed Flat (Rent)'."""
-    return f"{prop['area']} - {prop['bedrooms']} Bed {str(prop['type']).title()} ({str(prop['listing']).title()})"
+    ptype = str(prop.get("type", "")).strip()
+    listing = str(prop.get("listing", "")).strip().title()
+    bedrooms = prop.get("bedrooms", 0)
+    if ptype.lower() == "plot" and str(bedrooms).strip() in ("0", ""):
+        return f"{prop['area']} - Plot ({listing})"
+    return f"{prop['area']} - {bedrooms} Bed {ptype.title()} ({listing})"
 
 
 def validate_viewing_time(viewing_time: str) -> Tuple[Optional[datetime], Optional[str]]:
@@ -111,8 +117,9 @@ def validate_viewing_time(viewing_time: str) -> Tuple[Optional[datetime], Option
 def load_properties() -> List[Dict[str, Any]]:
     """
     Read all rows from properties.csv into a list of dictionaries.
-    Parses bedrooms and price_pkr to integers for accurate comparisons.
-    Loads listing_url (defaults to empty string if missing).
+    Parses bedrooms, price_pkr, and optional size_sqft/bathrooms to integers when numeric.
+    Preserves backward compatibility when optional columns (listing_url, size_sqft,
+    bathrooms, listing_id) are absent.
     """
     if not PROPERTIES_CSV.exists():
         raise FileNotFoundError(f"properties.csv not found at {PROPERTIES_CSV}")
@@ -121,28 +128,54 @@ def load_properties() -> List[Dict[str, Any]]:
     with open(PROPERTIES_CSV, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            bedrooms_raw = row["bedrooms"].strip()
-            price_raw = row["price_pkr"].strip()
-            listing_url_raw = row.get("listing_url", "")
-            properties.append({
-                "property_id": str(row["property_id"]).strip(),
-                "area": row["area"].strip(),
-                "type": row["type"].strip().lower(),
-                "listing": row["listing"].strip().lower(),
+            bedrooms_raw = str(row.get("bedrooms", "") or "").strip()
+            price_raw = str(row.get("price_pkr", "") or "").strip()
+            listing_url_raw = str(row.get("listing_url", "") or "").strip()
+            size_raw = str(row.get("size_sqft", "") or "").strip()
+            bath_raw = str(row.get("bathrooms", "") or "").strip()
+            listing_id_raw = str(row.get("listing_id", "") or "").strip()
+
+            prop: Dict[str, Any] = {
+                "property_id": str(row.get("property_id", "") or "").strip(),
+                "area": str(row.get("area", "") or "").strip(),
+                "type": str(row.get("type", "") or "").strip().lower(),
+                "listing": str(row.get("listing", "") or "").strip().lower(),
                 "bedrooms": int(bedrooms_raw) if bedrooms_raw.isdigit() else bedrooms_raw,
                 "price_pkr": int(price_raw) if price_raw.isdigit() else price_raw,
-                "status": row["status"].strip().lower(),
-                "listing_url": listing_url_raw.strip() if listing_url_raw else "",
-            })
+                "status": str(row.get("status", "") or "").strip().lower(),
+                "listing_url": listing_url_raw,
+            }
+            if size_raw:
+                prop["size_sqft"] = int(size_raw) if size_raw.isdigit() else size_raw
+            else:
+                prop["size_sqft"] = ""
+            if bath_raw:
+                prop["bathrooms"] = int(bath_raw) if bath_raw.isdigit() else bath_raw
+            else:
+                prop["bathrooms"] = ""
+            prop["listing_id"] = listing_id_raw
+            properties.append(prop)
     return properties
 
 
 def save_properties(properties: List[Dict[str, Any]]) -> None:
     """
     Write the complete list of property dictionaries back to properties.csv.
-    Preserves all columns including listing_url.
+    Preserves all columns including listing_url, size_sqft, bathrooms, and listing_id.
     """
-    fieldnames = ["property_id", "area", "type", "listing", "bedrooms", "price_pkr", "status", "listing_url"]
+    fieldnames = [
+        "property_id",
+        "area",
+        "type",
+        "listing",
+        "bedrooms",
+        "price_pkr",
+        "status",
+        "listing_url",
+        "size_sqft",
+        "bathrooms",
+        "listing_id",
+    ]
     with open(PROPERTIES_CSV, mode="w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -156,6 +189,9 @@ def save_properties(properties: List[Dict[str, Any]]) -> None:
                 "price_pkr": prop["price_pkr"],
                 "status": prop["status"],
                 "listing_url": prop.get("listing_url", ""),
+                "size_sqft": prop.get("size_sqft", ""),
+                "bathrooms": prop.get("bathrooms", ""),
+                "listing_id": prop.get("listing_id", ""),
             })
 
 
@@ -466,13 +502,323 @@ def save_slots(slots: List[Dict[str, str]]) -> None:
             })
 
 
+def is_agent_active(agent_row: Dict[str, Any]) -> bool:
+    """Return True unless agent_row explicitly has active set to false/inactive."""
+    val = str((agent_row or {}).get("active", "")).strip().lower()
+    return val not in ("false", "0", "no", "inactive")
+
+
+def active_agent_names() -> List[str]:
+    """Return names of all currently active agents from agents.csv."""
+    return [
+        str(a.get("agent_name", "")).strip()
+        for a in load_agents()
+        if is_agent_active(a) and str(a.get("agent_name", "")).strip()
+    ]
+
+
+def save_agents(agents: List[Dict[str, Any]]) -> None:
+    """Save all agent rows back to agents.csv preserving the active column."""
+    fieldnames = ["agent_name", "areas", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun", "active"]
+    with open(AGENTS_CSV, mode="w", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer.writeheader()
+        for a in agents:
+            row = {col: str(a.get(col, "")).strip() for col in fieldnames}
+            row["active"] = "true" if is_agent_active(a) else "false"
+            writer.writerow(row)
+
+
+_DAY_COLS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_TIME_WINDOW_RE = re.compile(r"^(\d{2}):(\d{2})-(\d{2}):(\d{2})$")
+
+
+def _validate_agent_payload(
+    areas: str,
+    schedule: Dict[str, str],
+) -> Tuple[Optional[str], List[str], Dict[str, str]]:
+    """Validate areas (non-empty) and Mon..Sun schedules ('off' or 24h HH:MM-HH:MM with end > start)."""
+    area_parts = [p.strip() for p in str(areas or "").split(";") if p.strip()]
+    if not area_parts:
+        return "Areas must not be empty.", [], {}
+
+    norm_sched: Dict[str, str] = {}
+    for day in _DAY_COLS:
+        raw = str((schedule or {}).get(day, "")).strip()
+        if raw.lower() == "off":
+            norm_sched[day] = "off"
+            continue
+        m = _TIME_WINDOW_RE.match(raw)
+        if not m:
+            return f"Invalid schedule for {day}: '{raw}'. Use 'off' or 24-hour HH:MM-HH:MM.", [], {}
+        sh, sm, eh, em = (int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4)))
+        if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+            return f"Invalid 24-hour time for {day}: '{raw}'.", [], {}
+        if (eh * 60 + em) <= (sh * 60 + sm):
+            return f"End time must be later than start time for {day}: '{raw}'.", [], {}
+        norm_sched[day] = f"{sh:02d}:{sm:02d}-{eh:02d}:{em:02d}"
+
+    return None, area_parts, norm_sched
+
+
+def add_agent(
+    agent_name: str,
+    areas: str,
+    schedule: Dict[str, str],
+    active: bool = True,
+) -> Dict[str, Any]:
+    """Add a new agent after validating uniqueness, non-empty areas, and Mon..Sun schedules."""
+    clean_name = str(agent_name or "").strip()
+    if len(clean_name) < 2 or not any(ch.isalpha() for ch in clean_name):
+        return {"status": "error", "message": "Agent name is required."}
+
+    agents = load_agents() if AGENTS_CSV.exists() else []
+    if any(str(a.get("agent_name", "")).strip().lower() == clean_name.lower() for a in agents):
+        return {"status": "error", "message": "An agent with this name already exists."}
+
+    err, area_parts, norm_sched = _validate_agent_payload(areas, schedule)
+    if err:
+        return {"status": "error", "message": err}
+
+    new_row: Dict[str, Any] = {
+        "agent_name": clean_name,
+        "areas": ";".join(area_parts),
+        **norm_sched,
+        "active": "true" if active else "false",
+    }
+    agents.append(new_row)
+    save_agents(agents)
+    if active:
+        ensure_slots(14)
+    return {"status": "success", "agent": new_row}
+
+
+def update_agent(
+    agent_name: str,
+    areas: str,
+    schedule: Dict[str, str],
+) -> Dict[str, Any]:
+    """Update an existing agent's areas and Mon..Sun schedule after strict validation."""
+    clean_name = str(agent_name or "").strip()
+    if not clean_name:
+        return {"status": "error", "message": "Agent name is required."}
+
+    agents = load_agents() if AGENTS_CSV.exists() else []
+    target = None
+    for a in agents:
+        if str(a.get("agent_name", "")).strip().lower() == clean_name.lower():
+            target = a
+            break
+    if target is None:
+        return {"status": "error", "message": f"Agent '{clean_name}' not found."}
+
+    err, area_parts, norm_sched = _validate_agent_payload(areas, schedule)
+    if err:
+        return {"status": "error", "message": err}
+
+    target["areas"] = ";".join(area_parts)
+    for day in _DAY_COLS:
+        target[day] = norm_sched[day]
+    save_agents(agents)
+    ensure_slots(14)
+    return {"status": "success", "agent": dict(target)}
+
+
+def _matching_active_agents_for_area(area: str, active_agents: List[Dict[str, Any]]) -> List[str]:
+    target_area = str(area or "").strip().lower()
+    if not target_area:
+        return []
+    out: List[str] = []
+    for a in active_agents:
+        areas_list = [x.strip().lower() for x in str(a.get("areas", "")).split(";") if x.strip()]
+        if any(target_area == x or target_area in x or x in target_area for x in areas_list):
+            out.append(str(a.get("agent_name", "")).strip())
+    return out
+
+
+def deactivate_agent_safely(agent_name: str) -> Dict[str, Any]:
+    """
+    Deactivate an agent only if all upcoming bookings can be auto-reassigned to other active
+    agents covering each property's area at the same date & time. Otherwise block with zero changes.
+    """
+    clean_name = str(agent_name or "").strip()
+    agents = load_agents() if AGENTS_CSV.exists() else []
+    target_agent = None
+    for a in agents:
+        if str(a.get("agent_name", "")).strip().lower() == clean_name.lower():
+            target_agent = a
+            break
+    if target_agent is None:
+        return {"status": "error", "message": f"Agent '{clean_name}' not found."}
+    if not is_agent_active(target_agent):
+        return {"status": "success", "reassigned": [], "message": f"Agent '{clean_name}' is already inactive."}
+
+    now = datetime.now()
+    slots = load_slots() if AGENT_SLOTS_CSV.exists() else []
+    props_by_id = {str(p.get("property_id", "")).strip(): p for p in load_properties()}
+    other_active = [
+        a for a in agents
+        if is_agent_active(a) and str(a.get("agent_name", "")).strip().lower() != clean_name.lower()
+    ]
+
+    upcoming_booked: List[Tuple[datetime, Dict[str, str]]] = []
+    for s in slots:
+        if str(s.get("agent_name", "")).strip().lower() != clean_name.lower():
+            continue
+        if str(s.get("status", "")).strip().lower() != "booked":
+            continue
+        try:
+            slot_dt = datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M")
+        except (ValueError, KeyError):
+            continue
+        if slot_dt > now:
+            upcoming_booked.append((slot_dt, s))
+
+    claimed_targets: set[Tuple[str, str, str]] = set()
+    planned: List[Tuple[datetime, Dict[str, str], Dict[str, str], str]] = []
+    unassigned: List[Dict[str, str]] = []
+
+    for slot_dt, old_slot in upcoming_booked:
+        pid = str(old_slot.get("property_id", "")).strip()
+        prop = props_by_id.get(pid, {})
+        area = str(prop.get("area", "")).strip()
+        date_s = old_slot.get("date", "").strip()
+        time_s = old_slot.get("time", "").strip()
+        covering = _matching_active_agents_for_area(area, other_active)
+
+        replacement_slot = None
+        replacement_agent = ""
+        for cand_name in covering:
+            for s in slots:
+                s_ag = str(s.get("agent_name", "")).strip()
+                key = (s_ag.lower(), s.get("date", "").strip(), s.get("time", "").strip())
+                if (
+                    s_ag.lower() == cand_name.lower()
+                    and s.get("date", "").strip() == date_s
+                    and s.get("time", "").strip() == time_s
+                    and str(s.get("status", "")).strip().lower() == "free"
+                    and key not in claimed_targets
+                ):
+                    replacement_slot = s
+                    replacement_agent = s_ag
+                    claimed_targets.add(key)
+                    break
+            if replacement_slot is not None:
+                break
+
+        if replacement_slot is None:
+            unassigned.append({
+                "customer_name": str(old_slot.get("customer_name", "")).strip(),
+                "property_id": pid,
+                "viewing_time": format_viewing_time(slot_dt),
+                "date": date_s,
+                "time": time_s,
+            })
+        else:
+            planned.append((slot_dt, old_slot, replacement_slot, replacement_agent))
+
+    if unassigned:
+        return {
+            "status": "blocked",
+            "unassigned": unassigned,
+            "message": (
+                f"Cannot deactivate {target_agent['agent_name'].strip()}: "
+                f"{len(unassigned)} upcoming booking(s) have no available active replacement."
+            ),
+        }
+
+    # Commit all reassignments atomically
+    reassigned: List[Dict[str, str]] = []
+    viewings = load_viewings() if VIEWINGS_CSV.exists() else []
+    old_name_canonical = str(target_agent.get("agent_name", "")).strip()
+
+    for slot_dt, old_slot, new_slot, new_agent in planned:
+        cust = str(old_slot.get("customer_name", "")).strip()
+        pid = str(old_slot.get("property_id", "")).strip()
+        listing = str(old_slot.get("listing", "")).strip()
+        readable_when = format_viewing_time(slot_dt)
+
+        new_slot["status"] = "booked"
+        new_slot["customer_name"] = cust
+        new_slot["property_id"] = pid
+        new_slot["listing"] = listing
+
+        old_slot["status"] = "off"
+        old_slot["customer_name"] = ""
+        old_slot["property_id"] = ""
+        old_slot["listing"] = ""
+
+        # Update matching row in viewings.csv in place
+        matched_bid = ""
+        for vr in reversed(viewings):
+            if (
+                str(vr.get("customer_name", "")).strip().lower() == cust.lower()
+                and str(vr.get("property_id", "")).strip() == pid
+                and str(vr.get("viewing_time", "")).strip() == readable_when
+                and str(vr.get("status", "")).strip().lower() in ("booked", "rescheduled")
+            ):
+                matched_bid = str(vr.get("booking_id", "")).strip()
+                break
+        if matched_bid:
+            reschedule_viewings_row(cust, matched_bid, readable_when, new_agent)
+
+        prop = props_by_id.get(pid)
+        prop_name = make_property_name(prop) if prop else f"Property {pid}"
+        log_viewing_event(
+            "reassigned",
+            cust,
+            pid,
+            prop_name,
+            readable_when,
+            new_agent,
+            details=f"reassigned from {old_name_canonical} on deactivation",
+            booking_id=matched_bid,
+        )
+        notify_staff(
+            f"[Reassigned] {cust} | Property {pid} | {readable_when} | {old_name_canonical} -> {new_agent}"
+        )
+        reassigned.append({
+            "customer_name": cust,
+            "property_id": pid,
+            "viewing_time": readable_when,
+            "old_agent": old_name_canonical,
+            "new_agent": new_agent,
+            "booking_id": matched_bid,
+        })
+
+    target_agent["active"] = "false"
+    save_agents(agents)
+    save_slots(slots)
+    ensure_slots(14)
+    return {"status": "success", "reassigned": reassigned}
+
+
+def activate_agent(agent_name: str) -> Dict[str, Any]:
+    """Reactivate a deactivated agent and generate their upcoming free slots."""
+    clean_name = str(agent_name or "").strip()
+    agents = load_agents() if AGENTS_CSV.exists() else []
+    target = None
+    for a in agents:
+        if str(a.get("agent_name", "")).strip().lower() == clean_name.lower():
+            target = a
+            break
+    if target is None:
+        return {"status": "error", "message": f"Agent '{clean_name}' not found."}
+    target["active"] = "true"
+    save_agents(agents)
+    ensure_slots(14)
+    return {"status": "success", "agent_name": str(target.get("agent_name", "")).strip()}
+
+
 def agent_for_area(area: str) -> Optional[str]:
     """
-    Finds the first agent whose areas list contains the specified property area (case-insensitive).
+    Finds the first active agent whose areas list contains the specified property area (case-insensitive).
     """
     agents = load_agents()
     target_area = area.strip().lower()
     for a in agents:
+        if not is_agent_active(a):
+            continue
         areas = [x.strip().lower() for x in a["areas"].split(";") if x.strip()]
         if any(target_area == x or target_area in x or x in target_area for x in areas):
             return a["agent_name"].strip()
@@ -481,12 +827,14 @@ def agent_for_area(area: str) -> Optional[str]:
 
 def agents_for_area(area: str) -> List[str]:
     """
-    Returns a list of agent names covering the specified property area (case-insensitive).
+    Returns a list of active agent names covering the specified property area (case-insensitive).
     """
     agents = load_agents()
     target_area = area.strip().lower()
     covering = []
     for a in agents:
+        if not is_agent_active(a):
+            continue
         areas = [x.strip().lower() for x in a["areas"].split(";") if x.strip()]
         if any(target_area == x or target_area in x or x in target_area for x in areas):
             covering.append(a["agent_name"].strip())
@@ -530,10 +878,12 @@ def format_slot_label(time_str: str) -> str:
 
 def free_slots_for(agent: str, date: str) -> List[str]:
     """
-    Returns the free slot labels (e.g. '10:00 AM - 11:00 AM') for a given agent and date (YYYY-MM-DD).
+    Returns the free slot labels (e.g. '10:00 AM - 11:00 AM') for an active agent and date (YYYY-MM-DD).
     """
-    slots = load_slots()
     agent_clean = agent.strip().lower()
+    if agent_clean not in {n.lower() for n in active_agent_names()}:
+        return []
+    slots = load_slots()
     date_clean = str(date).strip()
 
     free_labels = []
@@ -586,6 +936,8 @@ def ensure_slots(days_ahead: int = 14) -> None:
         day_name = current_date.strftime("%a")  # Mon, Tue, Wed, etc.
 
         for ag in agents:
+            if not is_agent_active(ag):
+                continue
             agent_name = ag["agent_name"].strip()
             hours = _working_hour_range(ag.get(day_name, "off"))
             if hours is None:
@@ -631,7 +983,11 @@ def ensure_slots(days_ahead: int = 14) -> None:
             continue
 
         ag = agent_schedules.get(s.get("agent_name", "").strip().lower())
-        hours = _working_hour_range(ag.get(slot_dt.strftime("%a"), "off")) if ag else None
+        hours = (
+            _working_hour_range(ag.get(slot_dt.strftime("%a"), "off"))
+            if (ag and is_agent_active(ag))
+            else None
+        )
         in_window = (hours is not None) and (hours[0] <= slot_dt.hour < hours[1]) and (slot_dt.minute == 0)
 
         if cur_status == "free" and not in_window:

@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -50,6 +51,7 @@ from agent import (
 from chat_log import load_chat, new_chat_id, save_chat
 import durable
 import guards
+import listings
 from brain import (
     agent_tools,
     build_system_instruction,
@@ -114,6 +116,12 @@ def get_stdio_mcp_status() -> str:
 LOGO_PATH = Path(__file__).parent / "assets" / "logo.png"
 LOGO_URI = "data:image/png;base64," + base64.b64encode(LOGO_PATH.read_bytes()).decode()
 PT_AVATAR_URI = LOGO_URI  # chat avatar = company logo
+PLACEHOLDER_PHOTO_PATH = Path(__file__).parent / "assets" / "photos_coming_soon.png"
+PLACEHOLDER_PHOTO_URI = (
+    "data:image/png;base64," + base64.b64encode(PLACEHOLDER_PHOTO_PATH.read_bytes()).decode()
+    if PLACEHOLDER_PHOTO_PATH.is_file()
+    else ""
+)
 
 # Suggestions shown under the centered search bar (icon, label shown, prompt put in the search bar).
 # Clicking one only fills the search bar. The customer edits it and presses Enter.
@@ -136,6 +144,7 @@ st.markdown(
         background-color: #FFFFFF !important;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
         color: #1B2430;
+        overflow-x: hidden !important;
     }
 
     /* Content column: centered, readable width, no big empty space at the top */
@@ -930,6 +939,285 @@ st.markdown(
     [data-testid="stChatMessage"]:has(.confirm-card) [data-testid="stMarkdownContainer"] {
         overflow: visible !important;
     }
+
+    /* ---------- Buyer property cards & owner listing form (Prime Time theme) ---------- */
+    [data-testid="stElementContainer"]:has(.pt-buyer-card-marker) {
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+        background: #FFFFFF !important;
+        border: 1px solid #E3E7ED !important;
+        border-top: 3px solid #B08D57 !important;
+        border-radius: 14px !important;
+        padding: 12px 14px 14px 14px !important;
+        margin: 6px 0 !important;
+        overflow: hidden !important;
+        box-shadow: 0 4px 16px rgba(15, 42, 74, 0.06) !important;
+        height: 100% !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: space-between !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) > div > [data-testid="stVerticalBlock"] {
+        gap: 0.5rem !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) [data-testid="stMarkdownContainer"] {
+        width: 100% !important;
+    }
+    @media (min-width: 701px) {
+        body:has(section[data-testid="stSidebar"][aria-expanded="false"]) [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            width: min(1200px, calc(100vw - 5.5rem)) !important;
+            max-width: none !important;
+            margin-left: 50% !important;
+            transform: translateX(-50%) !important;
+        }
+        body:has(section[data-testid="stSidebar"][aria-expanded="true"]) [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            width: min(1200px, calc(100vw - 21rem)) !important;
+            max-width: none !important;
+            margin-left: 50% !important;
+            transform: translateX(-50%) !important;
+        }
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            width: 100% !important;
+            max-width: 100% !important;
+            margin-left: 0 !important;
+            transform: none !important;
+        }
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-listing-form-marker) {
+        background: #FFFFFF !important;
+        border: 1px solid #E3E7ED !important;
+        border-top: 4px solid #0F2A4A !important;
+        border-radius: 12px !important;
+        padding: 18px 20px !important;
+        margin: 14px 0 18px 0 !important;
+        box-shadow: 0 6px 22px rgba(15, 42, 74, 0.07) !important;
+    }
+    .pt-listing-form-title {
+        font-family: 'Cormorant Garamond', Georgia, serif;
+        font-size: 1.55rem;
+        font-weight: 700;
+        color: #0F2A4A;
+        margin-bottom: 2px;
+    }
+    .pt-listing-form-sub {
+        color: #6B7685;
+        font-size: 0.88rem;
+        margin-bottom: 12px;
+    }
+    .pt-card-media-box {
+        position: relative;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        overflow: hidden;
+        background: #F7F4EE;
+        margin: 0 0 4px 0;
+        border-radius: 10px;
+    }
+    .pt-card-media-img {
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
+        object-fit: cover !important;
+        object-position: center !important;
+        display: block !important;
+    }
+    .pt-card-photo-count {
+        position: absolute;
+        bottom: 10px;
+        right: 10px;
+        background: rgba(15, 42, 74, 0.84);
+        color: #FFFFFF;
+        font-size: 0.74rem;
+        font-weight: 600;
+        padding: 4px 10px;
+        border-radius: 8px;
+        backdrop-filter: blur(2px);
+    }
+    .pt-card-meta-block {
+        min-height: 102px;
+        padding: 0;
+    }
+    .pt-card-price {
+        font-family: 'Inter', sans-serif;
+        font-size: 1.18rem;
+        font-weight: 800;
+        color: #0F2A4A;
+        line-height: 1.25;
+        margin: 2px 0 3px 0;
+    }
+    .pt-card-subline {
+        font-size: 0.85rem;
+        color: #4A5568;
+        font-weight: 500;
+        margin-bottom: 8px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+    }
+    .pt-card-specs {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 6px;
+        margin-bottom: 8px;
+    }
+    .pt-spec-pill {
+        background: #F7F4EE;
+        border: 1px solid #E3E7ED;
+        color: #1B2430;
+        font-size: 0.77rem;
+        font-weight: 600;
+        padding: 3px 8px;
+        border-radius: 7px;
+    }
+    .pt-photo-placeholder {
+        background: #F7F4EE;
+        border: 1px solid #E3E7ED;
+        border-radius: 10px;
+        width: 100%;
+        aspect-ratio: 4 / 3;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        text-align: center;
+        padding: 16px;
+        color: #0F2A4A;
+        font-size: 0.92rem;
+        font-weight: 600;
+        margin: 0 0 4px 0;
+        box-sizing: border-box;
+    }
+    .pt-zameen-wrap {
+        text-align: center;
+        margin-top: 4px;
+        padding: 0;
+        min-height: 22px;
+    }
+    .pt-zameen-link {
+        color: #8A6A3B !important;
+        font-size: 0.82rem !important;
+        font-weight: 600 !important;
+        text-decoration: none !important;
+        border-bottom: 1px solid rgba(176, 141, 87, 0.45);
+        padding-bottom: 1px;
+    }
+    .pt-zameen-link:hover {
+        color: #0F2A4A !important;
+        border-bottom-color: #0F2A4A;
+    }
+    .pt-carousel-dots {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 7px;
+        margin: 8px 0 12px 0;
+    }
+    .pt-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #CBD5E1;
+        display: inline-block;
+    }
+    .pt-dot-active {
+        background: #0F2A4A;
+        width: 9px;
+        height: 9px;
+    }
+    @media (max-width: 700px) {
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            flex-direction: column !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            margin-left: 0 !important;
+            transform: none !important;
+            gap: 10px !important;
+        }
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) > [data-testid="stColumn"] {
+            width: 100% !important;
+            flex: 1 1 100% !important;
+            min-width: 0 !important;
+        }
+        [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+            height: auto !important;
+        }
+        .pt-card-meta-block { min-height: auto; }
+        .pt-card-price { font-size: 1.06rem; }
+    }
+
+    /* ---------- Gallery st.dialog (Prime Time theme) ---------- */
+    .pt-dialog-header {
+        font-family: 'Cormorant Garamond', Georgia, serif;
+        font-size: 1.45rem;
+        font-weight: 700;
+        color: #0F2A4A;
+        line-height: 1.2;
+        margin-bottom: 10px;
+    }
+    .pt-dialog-main-img {
+        width: 100%;
+        height: 410px;
+        object-fit: contain;
+        background: #0B1F36;
+        border-radius: 12px;
+        display: block;
+    }
+    .pt-dialog-main-img-full {
+        width: 100%;
+        height: 72vh;
+        object-fit: contain;
+        background: #0B1F36;
+        border-radius: 12px;
+        display: block;
+    }
+    .pt-dialog-counter {
+        text-align: center;
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: #0F2A4A;
+        margin: 8px 0 10px 0;
+    }
+    .pt-thumb-frame {
+        border-radius: 8px;
+        overflow: hidden;
+        border: 2px solid #E3E7ED;
+        margin-bottom: 4px;
+        background: #F7F4EE;
+    }
+    .pt-thumb-frame-active {
+        border: 2.5px solid #B08D57 !important;
+        box-shadow: 0 0 0 2px rgba(176, 141, 87, 0.22);
+    }
+    .pt-thumb-img {
+        width: 100%;
+        height: 58px;
+        object-fit: cover;
+        display: block;
+    }
+    .st-key-gal_fs_toggle {
+        margin-top: -46px !important;
+        margin-right: 10px !important;
+        position: relative !important;
+        z-index: 10 !important;
+        display: flex !important;
+        justify-content: flex-end !important;
+    }
+    .st-key-gal_fs_toggle button {
+        background: rgba(15, 42, 74, 0.85) !important;
+        color: #FFFFFF !important;
+        border: 1px solid rgba(176, 141, 87, 0.7) !important;
+        border-radius: 8px !important;
+        min-height: 34px !important;
+        padding: 4px 10px !important;
+        font-weight: 700 !important;
+    }
+    .st-key-gal_fs_toggle button:hover {
+        background: #B08D57 !important;
+        border-color: #B08D57 !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -1013,13 +1301,18 @@ def get_viewings_df() -> pd.DataFrame:
 
 
 def get_free_slots_data(date_str: Optional[str] = None) -> List[Dict[str, str]]:
-    """Returns formatted free slots (sorted by agent, then by real clock time) for display."""
+    """Returns formatted free slots for active agents (sorted by agent, then clock time)."""
     try:
+        active_lower = {n.lower() for n in agent.active_agent_names()}
         slots = load_slots()
         target_date = date_str or datetime.now().strftime("%Y-%m-%d")
         matched = []
         for s in slots:
-            if s.get("date") == target_date and str(s.get("status", "")).strip().lower() == "free":
+            if (
+                s.get("date") == target_date
+                and str(s.get("status", "")).strip().lower() == "free"
+                and str(s.get("agent_name", "")).strip().lower() in active_lower
+            ):
                 matched.append({
                     "agent": s.get("agent_name", ""),
                     "date": format_date_readable(s.get("date", "")),
@@ -1038,28 +1331,111 @@ def get_free_slots_data(date_str: Optional[str] = None) -> List[Dict[str, str]]:
 # Session State Initialization
 # ==============================================================================
 
+def _is_owner_listing_turn(
+    user_text: str,
+    assistant_text: str,
+    tools: List[Dict[str, Any]],
+) -> bool:
+    """Detect whether an assistant turn responded to an owner wanting to list/sell/rent out a property."""
+    if tools:
+        return False
+    u = str(user_text or "").strip().lower()
+    a = str(assistant_text or "").strip().lower()
+    if "list my property" in a:
+        return True
+    eng_owner = any(
+        p in u
+        for p in (
+            "list my property",
+            "list a property",
+            "sell my ",
+            "selling my ",
+            "rent out my ",
+            "let out my ",
+            "post my property",
+            "submit my property",
+        )
+    )
+    ur_owner = any(tok in u for tok in ("apna ", "apni ", "apne ", "meri property", "mera flat", "mera ghar", "mera plot")) and any(
+        v in u for v in ("bechn", "sale", "rent", "kiray", "lagwan", "lagan", "daln", "list")
+    )
+    return eng_owner or ur_owner
+
+
+def _rebuild_search_tool_result(args: Dict[str, Any], t_status: str, t_summary: str) -> Dict[str, Any]:
+    """Re-hydrate search_properties results from properties.csv on ?chat= page refresh."""
+    if t_status == "success":
+        try:
+            call_args: Dict[str, Any] = {}
+            for k in ("area", "type", "listing", "property_id"):
+                if args.get(k):
+                    call_args[k] = args[k]
+            if args.get("max_budget"):
+                call_args["max_budget"] = int(float(str(args["max_budget"]).replace(",", "").strip()))
+            fresh = agent.search_properties(**call_args)
+            if isinstance(fresh, dict):
+                return fresh
+        except Exception:
+            pass
+    return {"status": t_status, "message": t_summary}
+
+
 def _rebuild_messages_and_contents(saved_chat: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], List[types.Content]]:
     """Reconstruct UI messages and Gemini Content turns from a saved chat_logs JSON."""
     ui_msgs: List[Dict[str, Any]] = []
     contents: List[types.Content] = []
+    last_user_text = ""
     for m in saved_chat.get("messages") or []:
         role = "user" if m.get("role") == "user" else "assistant"
         text = str(m.get("content", ""))
+        if role == "user":
+            last_user_text = text
         rebuilt_tools = []
         for t in (m.get("tools") or []):
+            t_name = str(t.get("name", ""))
+            t_args = t.get("args") or {}
             t_status = str(t.get("status", ""))
             t_summary = str(t.get("summary", ""))
+            _rehydrate_fn = globals().get("_rebuild_search_tool_result")
+            res_obj = (
+                _rehydrate_fn(t_args, t_status, t_summary)
+                if (t_name == "search_properties" and callable(_rehydrate_fn))
+                else {"status": t_status, "message": t_summary}
+            )
             rebuilt_tools.append({
-                "name": t.get("name", ""),
-                "args": t.get("args") or {},
+                "name": t_name,
+                "args": t_args,
                 "summary": t_summary,
-                "result": {"status": t_status, "message": t_summary},
+                "result": res_obj,
             })
+        _owner_fn = globals().get("_is_owner_listing_turn")
+        show_list_btn = bool(
+            role == "assistant"
+            and not bool(m.get("error"))
+            and not rebuilt_tools
+            and (
+                _owner_fn(last_user_text, text, rebuilt_tools)
+                if callable(_owner_fn)
+                else ("list my property" in text.lower())
+            )
+        )
+        rebuilt_booking_success = None
+        for rt in rebuilt_tools:
+            if rt["name"] == "book_viewing" and (rt.get("result") or {}).get("status") == "success":
+                rebuilt_booking_success = rt.get("summary") or "Booking confirmed"
+                break
+        is_staged_msg = bool(
+            role == "assistant"
+            and text.startswith("Please review the details below and click Confirm to ")
+        )
         ui_msgs.append({
             "role": role,
             "content": text,
             "error": bool(m.get("error")),
             "tools": rebuilt_tools,
+            "show_list_property_btn": show_list_btn,
+            "booking_success": rebuilt_booking_success,
+            "is_staged": is_staged_msg,
         })
         if text and not bool(m.get("error")):
             g_role = "user" if role == "user" else "model"
@@ -1249,6 +1625,9 @@ if "pending_checkpoint" not in st.session_state:
 if "pending_resume_checkpoint" not in st.session_state:
     st.session_state.pending_resume_checkpoint = None
 
+if "active_card_selection" not in st.session_state:
+    st.session_state.active_card_selection = None
+
 if "guard_user_id" not in st.session_state:
     st.session_state.guard_user_id = str(uuid.uuid4())
 
@@ -1295,6 +1674,12 @@ if "session_bootstrapped" not in st.session_state:
                     elif cp_status == "tool_done" and isinstance(cp.get("tool_result"), dict):
                         st.session_state.pending_resume_checkpoint = cp
                         st.session_state.pending_checkpoint = cp
+            try:
+                saved_sel = durable.load_state("card_selections", qp_chat)
+                if isinstance(saved_sel, dict) and saved_sel.get("property_id"):
+                    st.session_state.active_card_selection = saved_sel
+            except Exception:
+                pass
 
 
 def persist_chat() -> None:
@@ -1313,6 +1698,14 @@ def persist_chat() -> None:
                 [],
                 pending_checkpoint=st.session_state.get("pending_checkpoint"),
             )
+        except Exception:
+            pass
+        try:
+            sel = st.session_state.get("active_card_selection")
+            if isinstance(sel, dict) and sel.get("property_id"):
+                durable.save_state("card_selections", st.session_state.chat_id, sel)
+            else:
+                durable.clear_state("card_selections", st.session_state.chat_id)
         except Exception:
             pass
 
@@ -1344,7 +1737,7 @@ if api_key:
 
 def get_agent_config() -> types.GenerateContentConfig:
     return types.GenerateContentConfig(
-        system_instruction=build_system_instruction(),
+        system_instruction=build_system_instruction(allow_owner_listing=True),
         tools=agent_tools,
         temperature=0.2,
     )
@@ -1866,12 +2259,19 @@ def run_agent_turn(
                     success_badge = t["result"].get("message")
                     break
 
+            last_u = user_prompt or ""
+            if not last_u:
+                for prev in reversed(st.session_state.messages):
+                    if prev.get("role") == "user":
+                        last_u = str(prev.get("content", ""))
+                        break
             st.session_state.pending_checkpoint = None
             st.session_state.messages.append({
                 "role": "assistant",
                 "content": clean_text,
                 "tools": turn_tools_recorded,
                 "booking_success": success_badge,
+                "show_list_property_btn": _is_owner_listing_turn(last_u, clean_text, turn_tools_recorded),
             })
             break
 
@@ -1925,6 +2325,7 @@ with st.sidebar:
         if st.session_state.chat_id:
             try:
                 durable.save_web_checkpoint(st.session_state.chat_id, None)
+                durable.clear_state("card_selections", st.session_state.chat_id)
             except Exception:
                 pass
         st.session_state.messages = []
@@ -1933,7 +2334,14 @@ with st.sidebar:
         st.session_state.pending_submitting = None
         st.session_state.pending_checkpoint = None
         st.session_state.pending_resume_checkpoint = None
+        st.session_state.active_card_selection = None
         st.session_state.landing_input = ""
+        st.session_state.show_list_property_form = False
+        st.session_state.listing_submitting = False
+        st.session_state.pop("active_gallery_dialog", None)
+        st.session_state.pop("gallery_photo_idx", None)
+        st.session_state.pop("gallery_fullscreen", None)
+        st.session_state.pop("_gallery_last_pid", None)
         st.session_state.chat_id = None
         st.session_state.chat_started_at = ""
         try:
@@ -2107,6 +2515,899 @@ def describe_tool_for_display(t: Dict[str, Any]) -> Tuple[str, str]:
     return name.replace("_", " ").capitalize() + (f" → {status}" if status else ""), state
 
 
+def _collect_buyer_cards(msg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Collect unique approved property cards returned by search_properties in this turn."""
+    cards: List[Dict[str, Any]] = []
+    seen_pids: set[str] = set()
+    for t in (msg.get("tools") or []):
+        if str(t.get("name", "")) != "search_properties":
+            continue
+        res = t.get("result") or {}
+        if not isinstance(res, dict) or res.get("status") != "success":
+            continue
+        items = list(res.get("properties") or [])
+        if not items:
+            items = list(res.get("similar_available") or [])
+        for p in items:
+            if not isinstance(p, dict):
+                continue
+            if str(p.get("status", "available")).strip().lower() != "available":
+                continue
+            pid = str(p.get("property_id", "")).strip()
+            if pid and pid not in seen_pids:
+                seen_pids.add(pid)
+                cards.append(p)
+    return cards
+
+
+def _format_card_price(prop: Dict[str, Any]) -> str:
+    raw_price = prop.get("price_pkr", "")
+    try:
+        price_str = f"PKR {int(raw_price):,}"
+    except (TypeError, ValueError):
+        price_str = f"PKR {raw_price}"
+    if str(prop.get("listing", "")).strip().lower() == "rent":
+        return f"{price_str} / month"
+    return price_str
+
+
+def _is_valid_zameen_url(url: Any) -> bool:
+    """Return True only when url is an https link pointing to zameen.com or a subdomain."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return parsed.scheme.lower() == "https" and (host == "zameen.com" or host.endswith(".zameen.com"))
+
+
+def _resolve_property_media(prop: Dict[str, Any]) -> Tuple[str, Optional[str], int]:
+    """Return (lookup_id, thumb_path_or_none, photo_count) using existing listings helpers."""
+    lid = str(prop.get("listing_id", "")).strip()
+    pid = str(prop.get("property_id", "")).strip()
+    for candidate_id in (lid, pid):
+        if not candidate_id:
+            continue
+        thumb = listings.get_listing_card_thumb(candidate_id)
+        gallery = [gp for gp in listings.get_listing_gallery_photos(candidate_id) if Path(gp).is_file()]
+        if thumb and Path(thumb).is_file():
+            return candidate_id, thumb, (len(gallery) if gallery else 1)
+        if gallery:
+            return candidate_id, gallery[0], len(gallery)
+    return "", None, 0
+
+
+def _read_image_data_uri(file_path: str) -> Optional[str]:
+    """Read an image file into a base64 data URI for clean object-fit: cover overlays."""
+    try:
+        p = Path(file_path)
+        if not p.is_file():
+            return None
+        ext = p.suffix.lower()
+        mime = "image/png" if ext == ".png" else "image/jpeg"
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception:
+        return None
+
+
+def _render_single_buyer_card(
+    prop: Dict[str, Any],
+    msg_idx: int,
+    lock_state: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Render one fixed-height Prime Time property card inside the 3-card horizontal row."""
+    pid = str(prop.get("property_id", "")).strip()
+    area = str(prop.get("area", "")).strip()
+    ptype = str(prop.get("type", "")).strip().lower()
+    listing = str(prop.get("listing", "")).strip().lower()
+    listing_url = str(prop.get("listing_url", "")).strip()
+    lookup_id, thumb_path, photo_count = _resolve_property_media(prop)
+    data_uri = _read_image_data_uri(thumb_path) if thumb_path else None
+    has_photos = bool(data_uri)
+    warn_key = f"book_area_warn_{msg_idx}_{pid}"
+    is_group_locked = bool(
+        isinstance(lock_state, dict) and lock_state.get("locked_search_idx") == msg_idx
+    )
+    is_chosen = bool(
+        is_group_locked and str(lock_state.get("selected_pid", "")).strip() == pid
+    )
+    book_btn_label = "Selected" if is_chosen else "Book a Viewing"
+
+    with st.container(border=True):
+        st.markdown('<div class="pt-buyer-card-marker"></div>', unsafe_allow_html=True)
+
+        if has_photos and data_uri:
+            count_label = f"{photo_count} photo" if photo_count == 1 else f"{photo_count} photos"
+            st.markdown(
+                '<div class="pt-card-media-box">'
+                f'<img class="pt-card-media-img" src="{data_uri}" alt="Property {html_lib.escape(pid)}">'
+                f'<span class="pt-card-photo-count">&#128247; {html_lib.escape(count_label)}</span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+        elif PLACEHOLDER_PHOTO_URI:
+            st.markdown(
+                '<div class="pt-card-media-box">'
+                f'<img class="pt-card-media-img" src="{PLACEHOLDER_PHOTO_URI}" alt="Photos coming soon">'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="pt-photo-placeholder">'
+                '<div>Photos coming soon</div>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+
+        sub_parts = [f"Property #{pid}"]
+        if area:
+            sub_parts.append(area)
+        if ptype:
+            sub_parts.append(ptype.title())
+        subline = " · ".join(sub_parts)
+
+        spec_pills: List[str] = []
+        size_val = prop.get("size_sqft", "")
+        if str(size_val).strip():
+            try:
+                spec_pills.append(f"{int(size_val):,} sq ft")
+            except (TypeError, ValueError):
+                spec_pills.append(f"{size_val} sq ft")
+        beds_val = prop.get("bedrooms", "")
+        if str(beds_val).strip() and not (ptype == "plot" and str(beds_val).strip() == "0"):
+            spec_pills.append(f"{beds_val} Bed")
+        bath_val = prop.get("bathrooms", "")
+        if str(bath_val).strip():
+            spec_pills.append(f"{bath_val} Bath")
+        pills_html = "".join(
+            f'<span class="pt-spec-pill">{html_lib.escape(sp)}</span>'
+            for sp in spec_pills
+        )
+
+        st.markdown(
+            '<div class="pt-card-meta-block">'
+            f'<div class="pt-card-price">{html_lib.escape(_format_card_price(prop))}</div>'
+            f'<div class="pt-card-subline" title="{html_lib.escape(subline)}">{html_lib.escape(subline)}</div>'
+            f'<div class="pt-card-specs">{pills_html}</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+        if has_photos:
+            b1, b2 = st.columns(2, gap="small")
+            with b1:
+                if st.button(
+                    "View Photos",
+                    key=f"view_photos_{msg_idx}_{pid}",
+                    type="secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state["active_gallery_dialog"] = {
+                        "property_id": pid,
+                        "listing_id": lookup_id,
+                        "area": area,
+                        "type": ptype,
+                        "listing": listing,
+                        "listing_url": listing_url,
+                    }
+                    st.session_state["gallery_photo_idx"] = 0
+                    st.session_state["gallery_fullscreen"] = False
+                    st.session_state["_gallery_last_pid"] = pid
+                    st.rerun()
+            with b2:
+                book_clicked = st.button(
+                    book_btn_label,
+                    key=f"book_card_{msg_idx}_{pid}",
+                    type="primary",
+                    disabled=is_group_locked,
+                    use_container_width=True,
+                )
+        else:
+            book_clicked = st.button(
+                book_btn_label,
+                key=f"book_card_{msg_idx}_{pid}",
+                type="primary",
+                disabled=is_group_locked,
+                use_container_width=True,
+            )
+
+        if book_clicked and not is_group_locked:
+            covering = agent.agents_for_area(area) if area else []
+            if not covering:
+                st.session_state[warn_key] = (
+                    f"No active agent currently covers {area or 'this area'}, "
+                    f"so viewings cannot be booked for Property {pid} right now."
+                )
+                st.rerun()
+            else:
+                st.session_state.pop(warn_key, None)
+                st.session_state["show_list_property_form"] = False
+                if st.session_state.pending_action is not None or st.session_state.pending_checkpoint is not None:
+                    st.session_state.pending_action = None
+                    st.session_state.pending_submitting = None
+                    st.session_state.pending_checkpoint = None
+                    if st.session_state.chat_id:
+                        try:
+                            durable.save_web_checkpoint(st.session_state.chat_id, None)
+                        except Exception:
+                            pass
+                    if st.session_state.gemini_contents:
+                        last_turn = st.session_state.gemini_contents[-1]
+                        has_fc = any(
+                            getattr(p, "function_call", None) is not None
+                            for p in (getattr(last_turn, "parts", None) or [])
+                        )
+                        if getattr(last_turn, "role", None) == "model" and has_fc:
+                            st.session_state.gemini_contents.pop()
+                st.session_state["active_card_selection"] = {
+                    "search_msg_idx": msg_idx,
+                    "property_id": pid,
+                    "after_msg_count": len(st.session_state.messages),
+                }
+                book_prompt = f"I would like to book a viewing for Property {pid} in {area}."
+                st.session_state.messages.append({"role": "user", "content": book_prompt})
+                if not st.session_state.chat_id:
+                    st.session_state.chat_id = new_chat_id()
+                    st.session_state.chat_started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                persist_chat()
+                st.session_state.queued_prompt = book_prompt
+                st.rerun()
+
+        if _is_valid_zameen_url(listing_url):
+            st.markdown(
+                f'<div class="pt-zameen-wrap">'
+                f'<a class="pt-zameen-link" href="{html_lib.escape(listing_url, quote=True)}" '
+                f'target="_blank" rel="noopener noreferrer">View on Zameen.com &#8599;</a>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown('<div class="pt-zameen-wrap"></div>', unsafe_allow_html=True)
+
+        if st.session_state.get(warn_key):
+            st.warning(st.session_state[warn_key])
+
+
+def _is_explicit_reshow_request(user_text: str) -> bool:
+    """Return True if the user explicitly asked to view a property or its photos again."""
+    u = " ".join(str(user_text or "").lower().split())
+    if not u:
+        return False
+    if any(tok in u for tok in ("book", "viewing", "reschedul", "cancel", "appointment", "free slot")):
+        return False
+    if any(tok in u for tok in ("photo", "photos", "pic", "pics", "picture", "pictures", "image", "images", "gallery", "tasveer", "tasweer")):
+        return True
+    has_show_verb = any(tok in u for tok in ("show", "dikha", "dikhao", "dikhaye", "again", "wapas", "dobara", "card"))
+    has_prop_ref = bool(re.search(r"\b(property|flat|house|portion|plot|#?\d{2,4}|it|that|ye|yeh|woh)\b", u))
+    return has_show_verb and has_prop_ref
+
+
+def _message_should_show_cards(messages: List[Dict[str, Any]], idx: int) -> bool:
+    """
+    Decide whether assistant message `idx` should render buyer property cards.
+    Shows cards only where search results are first listed (or when explicitly re-requested),
+    never repeating property cards on booking/slot/confirm/success follow-up turns.
+    """
+    if not messages or idx < 0 or idx >= len(messages):
+        return False
+    suppressed_tools = {"book_viewing", "cancel_viewing", "reschedule_viewing", "find_free_slots"}
+    shown_pids: set[str] = set()
+
+    for i in range(idx + 1):
+        m = messages[i]
+        should_show = False
+        if (
+            m.get("role") == "assistant"
+            and not m.get("error")
+            and not m.get("is_staged")
+            and not m.get("booking_success")
+        ):
+            tools = m.get("tools") or []
+            has_suppressed = any(str(t.get("name", "")) in suppressed_tools for t in tools)
+            if not has_suppressed:
+                cards = _collect_buyer_cards(m)
+                if cards:
+                    search_tools = [
+                        t for t in tools
+                        if str(t.get("name", "")) == "search_properties"
+                        and isinstance(t.get("result"), dict)
+                        and t["result"].get("status") == "success"
+                    ]
+                    is_general = any(
+                        not str((t.get("args") or {}).get("property_id") or "").strip()
+                        for t in search_tools
+                    )
+                    has_unseen = any(
+                        str(p.get("property_id", "")).strip() not in shown_pids
+                        for p in cards
+                    )
+                    prev_user = ""
+                    for j in range(i - 1, -1, -1):
+                        if messages[j].get("role") == "user":
+                            prev_user = str(messages[j].get("content", ""))
+                            break
+                    explicit_reshow = _is_explicit_reshow_request(prev_user)
+                    should_show = is_general or has_unseen or explicit_reshow
+                    if should_show:
+                        for p in cards:
+                            pid = str(p.get("property_id", "")).strip()
+                            if pid:
+                                shown_pids.add(pid)
+        if i == idx:
+            return should_show
+    return False
+
+
+def _is_change_of_mind_message(user_text: str) -> bool:
+    """Return True if user expresses changing mind, skipping, or wanting a different property before confirm."""
+    u = " ".join(str(user_text or "").lower().split())
+    if not u:
+        return False
+    phrases = (
+        "changed my mind",
+        "change my mind",
+        "never mind",
+        "nevermind",
+        "don't book",
+        "do not book",
+        "dont book",
+        "cancel booking",
+        "skip booking",
+        "not interested",
+        "another property",
+        "different property",
+        "other property",
+        "something else",
+        "irada badal",
+        "nahi book",
+        "book mat",
+        "book nahi",
+        "mat book",
+        "rehne do",
+        "rehne dein",
+        "chhor do",
+        "chhor dein",
+        "koi aur property",
+        "doosri property",
+        "dusri property",
+        "aur dikhao",
+    )
+    return any(p in u for p in phrases)
+
+
+def _derive_card_booking_state(
+    messages: List[Dict[str, Any]],
+    pending_action: Optional[Dict[str, Any]] = None,
+    card_selection: Optional[Dict[str, Any]] = None,
+    viewings_by_bid: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute which search result message (if any) currently has its 'Book a Viewing' buttons locked
+    and which property_id should display 'Selected'.
+
+    Unlocks cleanly on Confirm Cancel, booking failure, turn API/quota error, customer change-of-mind
+    or pending-confirm interruption, same-property cancel_viewing, or a newer property search.
+    """
+    bid_to_pid: Dict[str, str] = {
+        str(k).strip().upper(): str(v).strip()
+        for k, v in (viewings_by_bid or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    search_card_pids: Dict[int, set[str]] = {}
+    last_shown_idx: Optional[int] = None
+
+    locked_idx: Optional[int] = None
+    selected_pid: Optional[str] = None
+    is_confirmed = False
+    sel_after_count = 0
+
+    if isinstance(card_selection, dict) and str(card_selection.get("property_id", "")).strip():
+        raw_idx = card_selection.get("search_msg_idx")
+        if raw_idx is not None:
+            locked_idx = int(raw_idx)
+        selected_pid = str(card_selection.get("property_id", "")).strip()
+        sel_after_count = int(card_selection.get("after_msg_count", 0) or 0)
+
+    def _find_search_idx_for_pid(pid: str, before_idx: int) -> Optional[int]:
+        for s_idx in sorted(search_card_pids.keys(), reverse=True):
+            if s_idx <= before_idx and pid in search_card_pids[s_idx]:
+                return s_idx
+        return last_shown_idx
+
+    def _extract_pid(text: Any) -> str:
+        m = re.search(r"\bProperty(?:\s+ID)?\s+#?(\w+)\b", str(text or ""), re.IGNORECASE)
+        return m.group(1).strip() if m else ""
+
+    def _extract_bid(text: Any) -> str:
+        m = re.search(r"\b(PT-[A-Z0-9]{4,10})\b", str(text or ""), re.IGNORECASE)
+        return m.group(1).strip().upper() if m else ""
+
+    for i, m in enumerate(messages or []):
+        if _message_should_show_cards(messages, i):
+            pids_here = {
+                str(p.get("property_id", "")).strip()
+                for p in _collect_buyer_cards(m)
+                if str(p.get("property_id", "")).strip()
+            }
+            search_card_pids[i] = pids_here
+            last_shown_idx = i
+            if locked_idx is not None and i > locked_idx:
+                locked_idx = None
+                selected_pid = None
+                is_confirmed = False
+
+        role = m.get("role")
+        if role == "user":
+            if selected_pid is not None and not is_confirmed and i >= sel_after_count:
+                prev_staged = i > 0 and bool(messages[i - 1].get("is_staged"))
+                if _is_change_of_mind_message(str(m.get("content", ""))) or prev_staged:
+                    locked_idx = None
+                    selected_pid = None
+                    is_confirmed = False
+            continue
+
+        if role != "assistant":
+            continue
+
+        if m.get("error"):
+            if selected_pid is not None and not is_confirmed and i >= sel_after_count:
+                locked_idx = None
+                selected_pid = None
+                is_confirmed = False
+            continue
+
+        for t in (m.get("tools") or []):
+            t_name = str(t.get("name", ""))
+            t_args = t.get("args") or {}
+            t_res = t.get("result") or {}
+            t_status = str(t_res.get("status", "")).strip().lower() if isinstance(t_res, dict) else ""
+
+            if t_name == "book_viewing":
+                b_pid = str(t_args.get("property_id") or "").strip()
+                if not b_pid and isinstance(t_res, dict):
+                    b_pid = _extract_pid(t_res.get("message")) or _extract_pid(t.get("summary"))
+                b_bid = ""
+                if isinstance(t_res, dict):
+                    b_bid = str(t_res.get("booking_id") or "").strip().upper() or _extract_bid(t_res.get("message"))
+                if not b_bid:
+                    b_bid = _extract_bid(t.get("summary"))
+                if b_bid and b_pid:
+                    bid_to_pid[b_bid] = b_pid
+
+                if t_status == "success" and b_pid:
+                    selected_pid = b_pid
+                    is_confirmed = True
+                    if locked_idx is None:
+                        locked_idx = _find_search_idx_for_pid(b_pid, i)
+                elif t_status in ("cancelled", "error") and i >= sel_after_count and not is_confirmed:
+                    locked_idx = None
+                    selected_pid = None
+                    is_confirmed = False
+
+            elif t_name == "cancel_viewing" and t_status == "success":
+                c_pid = str(t_res.get("property_id") or "").strip() if isinstance(t_res, dict) else ""
+                if not c_pid and isinstance(t_res, dict):
+                    c_pid = _extract_pid(t_res.get("message"))
+                if not c_pid:
+                    c_pid = _extract_pid(t.get("summary"))
+                c_bid = str(t_args.get("booking_id") or "").strip().upper()
+                if not c_bid and isinstance(t_res, dict):
+                    c_bid = str(t_res.get("booking_id") or "").strip().upper() or _extract_bid(t_res.get("message"))
+                if not c_bid:
+                    c_bid = _extract_bid(t.get("summary"))
+                if not c_pid and c_bid:
+                    c_pid = bid_to_pid.get(c_bid, "")
+
+                if selected_pid is not None and c_pid and c_pid == selected_pid and i >= sel_after_count:
+                    locked_idx = None
+                    selected_pid = None
+                    is_confirmed = False
+
+    if isinstance(pending_action, dict) and pending_action.get("name") == "book_viewing":
+        pa_pid = str((pending_action.get("args") or {}).get("property_id") or "").strip()
+        if pa_pid:
+            selected_pid = pa_pid
+            is_confirmed = False
+            if locked_idx is None:
+                locked_idx = _find_search_idx_for_pid(pa_pid, len(messages or []))
+
+    return {
+        "locked_search_idx": locked_idx,
+        "selected_pid": selected_pid,
+        "is_confirmed": is_confirmed,
+    }
+
+
+def _render_buyer_cards_for_message(
+    msg: Dict[str, Any],
+    msg_idx: int,
+    lock_state: Optional[Dict[str, Any]] = None,
+) -> None:
+    cards = _collect_buyer_cards(msg)
+    if not cards:
+        return
+    per_page = 3
+    total_pages = (len(cards) + per_page - 1) // per_page
+    page_key = f"cards_page_{msg_idx}"
+    page = int(st.session_state.get(page_key, 0) or 0)
+    page = max(0, min(page, total_pages - 1))
+    st.session_state[page_key] = page
+    page_cards = cards[page * per_page: (page + 1) * per_page]
+
+    if total_pages > 1:
+        col_prev, col_mid, col_next = st.columns([0.55, 8.9, 0.55], vertical_alignment="center")
+        with col_prev:
+            if st.button(
+                "‹",
+                key=f"cards_prev_{msg_idx}",
+                disabled=(page <= 0),
+                help="Previous properties",
+                use_container_width=True,
+            ):
+                st.session_state[page_key] = max(0, page - 1)
+                st.rerun()
+        with col_mid:
+            grid_cols = st.columns(per_page, gap="medium")
+            for col_slot, prop in zip(grid_cols, page_cards):
+                with col_slot:
+                    _render_single_buyer_card(prop, msg_idx, lock_state=lock_state)
+        with col_next:
+            if st.button(
+                "›",
+                key=f"cards_next_{msg_idx}",
+                disabled=(page >= total_pages - 1),
+                help="Next properties",
+                use_container_width=True,
+            ):
+                st.session_state[page_key] = min(total_pages - 1, page + 1)
+                st.rerun()
+
+        dots_html = "".join(
+            f'<span class="pt-dot{" pt-dot-active" if i == page else ""}"></span>'
+            for i in range(total_pages)
+        )
+        st.markdown(f'<div class="pt-carousel-dots">{dots_html}</div>', unsafe_allow_html=True)
+    else:
+        grid_cols = st.columns(per_page, gap="medium")
+        for col_slot, prop in zip(grid_cols, page_cards):
+            with col_slot:
+                _render_single_buyer_card(prop, msg_idx, lock_state=lock_state)
+
+
+def _clear_gallery_dialog() -> None:
+    """Clear gallery dialog state on Close button, X click, or Esc dismiss."""
+    st.session_state.pop("active_gallery_dialog", None)
+    st.session_state["gallery_photo_idx"] = 0
+    st.session_state["gallery_fullscreen"] = False
+    st.session_state.pop("_gallery_last_pid", None)
+
+
+def _step_gallery_idx(delta: int, total: int) -> None:
+    cur = int(st.session_state.get("gallery_photo_idx", 0) or 0)
+    st.session_state["gallery_photo_idx"] = max(0, min(total - 1, cur + delta))
+
+
+def _set_gallery_idx(idx: int) -> None:
+    st.session_state["gallery_photo_idx"] = max(0, int(idx))
+
+
+def _toggle_gallery_fullscreen() -> None:
+    st.session_state["gallery_fullscreen"] = not bool(st.session_state.get("gallery_fullscreen"))
+
+
+@st.dialog("Property Photos", width="large", dismissible=True, on_dismiss=_clear_gallery_dialog)
+def _render_photo_gallery_dialog() -> None:
+    """Lazy-loaded large photo gallery modal with prev/next arrows, thumbnails, Zameen link & fullscreen."""
+    info = st.session_state.get("active_gallery_dialog") or {}
+    pid = str(info.get("property_id", "")).strip()
+    lookup_id = str(info.get("listing_id", "")).strip() or pid
+    area = str(info.get("area", "")).strip()
+    ptype = str(info.get("type", "")).strip().title()
+    listing = str(info.get("listing", "")).strip().upper()
+    listing_url = str(info.get("listing_url", "")).strip()
+
+    if st.session_state.get("_gallery_last_pid") != pid:
+        st.session_state["gallery_photo_idx"] = 0
+        st.session_state["gallery_fullscreen"] = False
+        st.session_state["_gallery_last_pid"] = pid
+
+    gallery_paths = [gp for gp in listings.get_listing_gallery_photos(lookup_id) if Path(gp).is_file()]
+    if not gallery_paths:
+        thumb_fallback = listings.get_listing_card_thumb(lookup_id)
+        if thumb_fallback and Path(thumb_fallback).is_file():
+            gallery_paths = [thumb_fallback]
+
+    is_full = bool(st.session_state.get("gallery_fullscreen"))
+    if is_full:
+        st.markdown(
+            '<style>'
+            '[data-testid="stDialog"] [role="dialog"] {'
+            'width: 96vw !important; max-width: 96vw !important; min-height: 92vh !important;'
+            '}'
+            '</style>',
+            unsafe_allow_html=True,
+        )
+
+    title_bits = [f"Property #{pid}"]
+    if area:
+        title_bits.append(area)
+    if ptype or listing:
+        title_bits.append(" · ".join(x for x in (ptype, listing) if x))
+    st.markdown(
+        f'<div class="pt-dialog-header">{html_lib.escape(" · ".join(title_bits))}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if not gallery_paths:
+        st.info("Photos coming soon.")
+        if st.button("Close", key="gal_close_empty", type="secondary"):
+            _clear_gallery_dialog()
+            st.rerun()
+        return
+
+    total = len(gallery_paths)
+    cur_idx = int(st.session_state.get("gallery_photo_idx", 0) or 0)
+    cur_idx = max(0, min(cur_idx, total - 1))
+    st.session_state["gallery_photo_idx"] = cur_idx
+
+    main_uri = _read_image_data_uri(gallery_paths[cur_idx])
+    c_prev, c_main, c_next = st.columns([0.7, 8.6, 0.7], vertical_alignment="center")
+    with c_prev:
+        st.button(
+            "‹",
+            key="gal_prev_btn",
+            disabled=(cur_idx <= 0),
+            on_click=_step_gallery_idx,
+            args=(-1, total),
+            use_container_width=True,
+            help="Previous photo",
+        )
+    with c_main:
+        if main_uri:
+            img_cls = "pt-dialog-main-img-full" if is_full else "pt-dialog-main-img"
+            st.markdown(
+                f'<img class="{img_cls}" src="{main_uri}" alt="Photo {cur_idx + 1} of {total}">',
+                unsafe_allow_html=True,
+            )
+            st.button(
+                "Exit Full Screen" if is_full else "⛶",
+                key="gal_fs_toggle",
+                on_click=_toggle_gallery_fullscreen,
+                help="Exit full screen" if is_full else "View full screen",
+            )
+        else:
+            st.info("Photo could not be loaded.")
+    with c_next:
+        st.button(
+            "›",
+            key="gal_next_btn",
+            disabled=(cur_idx >= total - 1),
+            on_click=_step_gallery_idx,
+            args=(1, total),
+            use_container_width=True,
+            help="Next photo",
+        )
+
+    st.markdown(f'<div class="pt-dialog-counter">{cur_idx + 1} / {total}</div>', unsafe_allow_html=True)
+
+    if not is_full and total > 1:
+        thumb_cols = st.columns(total, gap="small")
+        for i, (t_col, t_path) in enumerate(zip(thumb_cols, gallery_paths)):
+            t_uri = _read_image_data_uri(t_path)
+            with t_col:
+                frame_cls = "pt-thumb-frame pt-thumb-frame-active" if i == cur_idx else "pt-thumb-frame"
+                if t_uri:
+                    st.markdown(
+                        f'<div class="{frame_cls}"><img class="pt-thumb-img" src="{t_uri}" alt="Thumb {i + 1}"></div>',
+                        unsafe_allow_html=True,
+                    )
+                st.button(
+                    f"{i + 1}",
+                    key=f"gal_thumb_{pid}_{i}",
+                    type="primary" if i == cur_idx else "secondary",
+                    on_click=_set_gallery_idx,
+                    args=(i,),
+                    use_container_width=True,
+                )
+
+    foot_left, foot_right = st.columns([2, 1], gap="small")
+    with foot_left:
+        if _is_valid_zameen_url(listing_url):
+            st.link_button("View on Zameen.com ↗", listing_url, use_container_width=True)
+    with foot_right:
+        if st.button("Close", key="gal_close_btn", type="secondary", use_container_width=True):
+            _clear_gallery_dialog()
+            st.rerun()
+
+
+def _recent_user_uses_roman_urdu(messages: List[Dict[str, Any]]) -> bool:
+    """Detect if recent customer prompts are in Roman Urdu rather than English."""
+    recent_user = " ".join(
+        str(m.get("content", "")).lower()
+        for m in reversed(messages or [])
+        if m.get("role") == "user"
+    )[:500]
+    urdu_markers = (
+        "mein ", " hai", " hain", "apna", "apni", "apne", "bechn", "lagwan",
+        "lagan", "kiray", "chahiye", "humara", "mera ", "meri ", "karna", "karni", "abhi ",
+    )
+    return any(tok in recent_user for tok in urdu_markers)
+
+
+def render_list_property_form() -> None:
+    """Render the owner property submission form (matching Prime Time theme, preserves errors)."""
+    if st.session_state.get("listing_submit_success"):
+        st.success(st.session_state.pop("listing_submit_success"))
+
+    if not st.session_state.get("show_list_property_form"):
+        return
+
+    area_options = [
+        "Clifton",
+        "DHA Phase 6",
+        "DHA Phase 7",
+        "Gulshan-e-Iqbal",
+        "Gulistan-e-Jauhar",
+        "North Nazimabad",
+        "Bahadurabad",
+        "Other",
+    ]
+    is_submitting = bool(st.session_state.get("listing_submitting"))
+
+    with st.container(border=True):
+        st.markdown(
+            '<div class="pt-listing-form-marker"></div>'
+            '<div class="pt-listing-form-title">List Your Property</div>'
+            '<div class="pt-listing-form-sub">'
+            'Submit your property for Owner review. Your name and phone stay strictly private.'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+        if st.session_state.get("listing_form_error"):
+            st.error(st.session_state.pop("listing_form_error"))
+
+        r1c1, r1c2, r1c3 = st.columns(3)
+        with r1c1:
+            listing_val = st.selectbox("Listing For", ["rent", "sale"], key="lf_listing")
+        with r1c2:
+            type_val = st.selectbox("Property Type", ["flat", "house", "portion", "plot"], key="lf_type")
+        with r1c3:
+            area_choice = st.selectbox("Area", area_options, key="lf_area_choice")
+
+        custom_area = ""
+        if area_choice == "Other":
+            custom_area = st.text_input("Specify Karachi Area", key="lf_area_custom", placeholder="e.g. PECHS")
+        area_val = custom_area.strip() if area_choice == "Other" else area_choice
+
+        r2c1, r2c2 = st.columns(2)
+        with r2c1:
+            price_val = st.number_input("Price (PKR)", min_value=1000, step=5000, value=150000, key="lf_price")
+        with r2c2:
+            size_val = st.number_input("Size (sq ft)", min_value=100, step=50, value=1200, key="lf_size")
+
+        r3c1, r3c2 = st.columns(2)
+        with r3c1:
+            bed_val = st.number_input("Bedrooms", min_value=0, max_value=20, value=0 if type_val == "plot" else 2, key="lf_bedrooms")
+        with r3c2:
+            bath_val = st.number_input("Bathrooms", min_value=0, max_value=20, value=0 if type_val == "plot" else 2, key="lf_bathrooms")
+            if type_val == "plot":
+                st.caption("0 bathrooms allowed for plots.")
+
+        r4c1, r4c2 = st.columns(2)
+        with r4c1:
+            owner_name = st.text_input("Owner Name", key="lf_owner_name", placeholder="Full name")
+        with r4c2:
+            owner_phone = st.text_input("Owner Phone", key="lf_owner_phone", placeholder="e.g. 0300-1234567")
+
+        photos = st.file_uploader(
+            "Property Photos (1–6, JPG/PNG, max 5 MB each)",
+            type=["jpg", "jpeg", "png"],
+            accept_multiple_files=True,
+            key="lf_photos",
+        )
+
+        btn_sub, btn_can, _ = st.columns([1.8, 1.2, 3])
+        with btn_sub:
+            submit_clicked = st.button(
+                "Submitting..." if is_submitting else "Submit for Review",
+                key="lf_submit_btn",
+                type="primary",
+                use_container_width=True,
+                disabled=is_submitting,
+            )
+        with btn_can:
+            if st.button("Cancel", key="lf_cancel_btn", type="secondary", use_container_width=True, disabled=is_submitting):
+                st.session_state["show_list_property_form"] = False
+                st.session_state["listing_submitting"] = False
+                st.rerun()
+
+        if submit_clicked:
+            st.session_state["listing_submitting"] = True
+            token = str(st.session_state.get("listing_submit_token") or uuid.uuid4().hex)
+            res = listings.submit_listing(
+                listing=listing_val,
+                prop_type=type_val,
+                area=area_val,
+                price_pkr=price_val,
+                size_sqft=size_val,
+                bedrooms=bed_val,
+                bathrooms=bath_val,
+                owner_name=owner_name,
+                owner_phone=owner_phone,
+                photos=photos or [],
+                submit_token=token,
+            )
+            st.session_state["listing_submitting"] = False
+            if res.get("status") != "success":
+                if res.get("code") == "no_active_agent":
+                    st.session_state["listing_form_error"] = (
+                        "Abhi is area mein humara koi agent nahi hai."
+                        if _recent_user_uses_roman_urdu(st.session_state.messages)
+                        else "We don't have an active agent covering this area right now."
+                    )
+                else:
+                    st.session_state["listing_form_error"] = res.get("message", "Could not submit listing.")
+                st.rerun()
+            else:
+                for k in (
+                    "lf_listing",
+                    "lf_type",
+                    "lf_area_choice",
+                    "lf_area_custom",
+                    "lf_price",
+                    "lf_size",
+                    "lf_bedrooms",
+                    "lf_bathrooms",
+                    "lf_owner_name",
+                    "lf_owner_phone",
+                    "lf_photos",
+                ):
+                    st.session_state.pop(k, None)
+                st.session_state["listing_submit_token"] = uuid.uuid4().hex
+                st.session_state["show_list_property_form"] = False
+                st.session_state["listing_submit_success"] = (
+                    f"Submitted listing {res.get('listing_id', '')} for review. "
+                    "Once approved by the Owner, it will appear to buyers."
+                )
+                st.rerun()
+
+
+_has_cancel_tool = any(
+    str(t.get("name", "")) == "cancel_viewing"
+    for m in st.session_state.messages
+    for t in (m.get("tools") or [])
+)
+_viewings_bid_map: Dict[str, str] = {}
+if _has_cancel_tool:
+    try:
+        for _vr in agent.load_viewings():
+            _bid = str(_vr.get("booking_id", "")).strip().upper()
+            _pid = str(_vr.get("property_id", "")).strip()
+            if _bid and _pid:
+                _viewings_bid_map[_bid] = _pid
+    except Exception:
+        pass
+
+_card_lock_state = _derive_card_booking_state(
+    st.session_state.messages,
+    pending_action=st.session_state.get("pending_action"),
+    card_selection=st.session_state.get("active_card_selection"),
+    viewings_by_bid=_viewings_bid_map,
+)
+if _card_lock_state.get("locked_search_idx") is None and st.session_state.get("active_card_selection") is not None:
+    st.session_state.active_card_selection = None
+    if st.session_state.chat_id:
+        try:
+            durable.clear_state("card_selections", st.session_state.chat_id)
+        except Exception:
+            pass
+
 for idx, msg in enumerate(st.session_state.messages):
     role = msg.get("role", "assistant")
     avatar = PT_AVATAR_URI if role == "assistant" else None
@@ -2137,6 +3438,16 @@ for idx, msg in enumerate(st.session_state.messages):
         # Summary cards for Booking Confirmed / Viewing Rescheduled / Viewing Cancelled
         render_action_card(msg)
 
+    if role == "assistant" and not msg.get("error"):
+        if _message_should_show_cards(st.session_state.messages, idx):
+            _render_buyer_cards_for_message(msg, idx, lock_state=_card_lock_state)
+        if msg.get("show_list_property_btn"):
+            if st.button("List My Property", key=f"list_prop_btn_{idx}", type="primary"):
+                st.session_state["show_list_property_form"] = True
+                if not st.session_state.get("listing_submit_token"):
+                    st.session_state["listing_submit_token"] = uuid.uuid4().hex
+                st.rerun()
+
     # "What I checked": friendly line per tool, real tool call underneath (shown BELOW the reply)
     tools = msg.get("tools", [])
     if tools:
@@ -2157,6 +3468,11 @@ for idx, msg in enumerate(st.session_state.messages):
                     '</div>',
                     unsafe_allow_html=True,
                 )
+
+
+render_list_property_form()
+if st.session_state.get("active_gallery_dialog"):
+    _render_photo_gallery_dialog()
 
 
 # ==============================================================================
@@ -2317,6 +3633,16 @@ if chat_started:
 active_prompt = landing_prompt or bottom_input
 if active_prompt:
     if st.session_state.pending_action is not None or st.session_state.pending_checkpoint is not None:
+        if (
+            isinstance(st.session_state.pending_action, dict)
+            and st.session_state.pending_action.get("name") == "book_viewing"
+        ):
+            st.session_state.active_card_selection = None
+            if st.session_state.chat_id:
+                try:
+                    durable.clear_state("card_selections", st.session_state.chat_id)
+                except Exception:
+                    pass
         st.session_state.pending_action = None
         st.session_state.pending_submitting = None
         st.session_state.pending_checkpoint = None
