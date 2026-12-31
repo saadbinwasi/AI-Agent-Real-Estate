@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1), `f1d7dd7` (Listings Part 2), `d080673` (Hybrid Review Part 1), plus Hybrid Review Part 2 (bilingual no-agent submit guard, area-agent `Pending Listings` tab, Super Admin `"No active agent"` badge/warnings, and deactivation orphan notice)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1), `f1d7dd7` (Listings Part 2), `d080673` (Hybrid Review Part 1), `9b24c05` (Hybrid Review Part 2), plus Buyer Cards Part 1 (3-card horizontal carousel, fixed-height cover cards, Zameen URL validation)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -107,7 +107,7 @@
 - `format_links_markdown(text)`, `format_time_12h(time_str)`, `format_date_readable(date_str)`, `format_viewing_readable(value)` — Display formatters.
 - `get_properties_df()`, `get_viewings_df()`, `get_free_slots_data(date_str)` — Read-only UI table helpers.
 - `_rebuild_search_tool_result(args, t_status, t_summary)` / `_rebuild_messages_and_contents(saved_chat)` — Restores UI messages, `search_properties` card payloads, `"List My Property"` intent flag, and Gemini `Content` turns from `chat_logs/*.json` across page refresh.
-- `_is_owner_listing_turn(user_text, assistant_text, tools)`, `_recent_user_uses_roman_urdu(messages)`, `_collect_buyer_cards(msg)`, `_render_single_buyer_card(prop, msg_idx)`, `_render_buyer_cards_for_message(msg, msg_idx)`, `render_list_property_form()` — Owner listing button/form (bilingual `no_active_agent` check, preserving inputs across validation errors, isolating owner PII from Gemini/`chat_logs`) and responsive Prime Time buyer cards (3-card initial cap + `"Show more"`, lazy `"View Photos"` gallery, `"Photos coming soon"` fallback, area-check `"Book a Viewing"`).
+- `_is_owner_listing_turn(user_text, assistant_text, tools)`, `_recent_user_uses_roman_urdu(messages)`, `_collect_buyer_cards(msg)`, `_is_valid_zameen_url(url)`, `_resolve_property_media(prop)`, `_read_image_data_uri(file_path)`, `_render_single_buyer_card(prop, msg_idx)`, `_render_buyer_cards_for_message(msg, msg_idx)`, `render_list_property_form()` — Owner listing button/form (bilingual `no_active_agent` check, preserving inputs across validation errors, isolating owner PII from Gemini/`chat_logs`) and horizontal 3-card equal-height Prime Time buyer carousel (`<` / `>` arrows + dots per message, fixed `175px` `object-fit: cover` cover with `SALE`/`RENT` + photo-count overlays, `"Photos coming soon"` fallback hiding `"View Photos"`, validated `https` `View on Zameen.com ↗` links, and area-check `"Book a Viewing"`).
 - `_stable_action_key(chat_id, name, args)`, `_serialize_pending_checkpoint(...)`, `_deserialize_pending_action(checkpoint, chat_id)` — Crash-safe Rule 4 checkpoint serialization.
 - `_execute_ui_action_once(...)` — Runs Confirm/Cancel at most once via `durable.run_once(f"ui:{action_key}")`.
 - `persist_chat()` — Saves `chat_logs/<chat_id>.json` and `durable.save_web_session(...)`.

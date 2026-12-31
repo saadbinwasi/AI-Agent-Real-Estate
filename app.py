@@ -29,6 +29,7 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlparse
 import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
@@ -937,10 +938,14 @@ st.markdown(
         background: #FFFFFF !important;
         border: 1px solid #E3E7ED !important;
         border-top: 3px solid #B08D57 !important;
-        border-radius: 12px !important;
-        padding: 14px 16px !important;
-        margin: 10px 0 !important;
-        box-shadow: 0 4px 14px rgba(15, 42, 74, 0.05) !important;
+        border-radius: 14px !important;
+        padding: 12px 14px 14px 14px !important;
+        margin: 6px 0 !important;
+        box-shadow: 0 4px 16px rgba(15, 42, 74, 0.06) !important;
+        min-height: 392px !important;
+        display: flex !important;
+        flex-direction: column !important;
+        justify-content: space-between !important;
     }
     [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-listing-form-marker) {
         background: #FFFFFF !important;
@@ -963,89 +968,145 @@ st.markdown(
         font-size: 0.88rem;
         margin-bottom: 12px;
     }
-    .pt-card-head {
-        display: flex;
-        flex-wrap: wrap;
-        align-items: center;
-        gap: 8px;
-        margin-bottom: 6px;
+    .pt-card-media-box {
+        position: relative;
+        width: 100%;
+        height: 175px;
+        border-radius: 10px;
+        overflow: hidden;
+        background: #EEF2F7;
+        margin-bottom: 10px;
     }
-    .pt-card-title {
-        font-family: 'Cormorant Garamond', Georgia, serif;
-        font-size: 1.32rem;
-        font-weight: 700;
-        color: #0F2A4A;
-        line-height: 1.2;
+    .pt-card-media-img {
+        width: 100%;
+        height: 175px;
+        object-fit: cover;
+        display: block;
     }
-    .pt-badge-listing {
-        background: #0F2A4A;
-        color: #F7F4EE;
-        font-size: 0.7rem;
+    .pt-card-badge-overlay {
+        position: absolute;
+        top: 10px;
+        left: 10px;
+        background: #B08D57;
+        color: #FFFFFF;
+        font-size: 0.68rem;
         font-weight: 700;
-        letter-spacing: 0.05em;
-        padding: 2px 8px;
+        letter-spacing: 0.06em;
+        padding: 3px 10px;
         border-radius: 999px;
         text-transform: uppercase;
+        box-shadow: 0 2px 6px rgba(11, 31, 54, 0.25);
     }
-    .pt-badge-type {
-        background: #F7F4EE;
-        border: 1px solid #D8C7A8;
-        color: #6D5229;
+    .pt-card-badge-rent {
+        background: #0F2A4A !important;
+        color: #F7F4EE !important;
+    }
+    .pt-card-photo-count {
+        position: absolute;
+        bottom: 8px;
+        right: 8px;
+        background: rgba(15, 42, 74, 0.82);
+        color: #FFFFFF;
         font-size: 0.72rem;
         font-weight: 600;
-        padding: 2px 8px;
-        border-radius: 999px;
+        padding: 3px 9px;
+        border-radius: 8px;
+        backdrop-filter: blur(2px);
     }
-    .pt-badge-avail {
-        background: #E8F5EE;
-        border: 1px solid #BFE3CE;
-        color: #2E7D5B;
-        font-size: 0.7rem;
-        font-weight: 700;
-        padding: 2px 8px;
-        border-radius: 999px;
-        text-transform: uppercase;
+    .pt-card-meta-block {
+        min-height: 104px;
     }
     .pt-card-price {
-        font-size: 1.12rem;
-        font-weight: 700;
+        font-family: 'Inter', sans-serif;
+        font-size: 1.15rem;
+        font-weight: 800;
         color: #0F2A4A;
-        margin: 4px 0 8px 0;
+        line-height: 1.25;
+        margin: 0 0 3px 0;
+    }
+    .pt-card-subline {
+        font-size: 0.83rem;
+        color: #4A5568;
+        font-weight: 500;
+        margin-bottom: 8px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .pt-card-specs {
         display: flex;
         flex-wrap: wrap;
-        gap: 8px;
-        margin-bottom: 10px;
+        gap: 6px;
+        margin-bottom: 8px;
     }
     .pt-spec-pill {
         background: #F7F4EE;
         border: 1px solid #E3E7ED;
         color: #1B2430;
-        font-size: 0.82rem;
+        font-size: 0.76rem;
         font-weight: 600;
-        padding: 4px 10px;
-        border-radius: 8px;
+        padding: 3px 8px;
+        border-radius: 7px;
     }
     .pt-photo-placeholder {
-        background: linear-gradient(135deg, #F7F4EE 0%, #EEF2F7 100%);
+        background: #F7F4EE;
         border: 1px dashed #B08D57;
         border-radius: 10px;
-        min-height: 150px;
+        height: 175px;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
+        gap: 6px;
         text-align: center;
-        padding: 16px;
+        padding: 12px;
         color: #6B7685;
         font-size: 0.86rem;
         font-weight: 600;
+        margin-bottom: 10px;
+    }
+    .pt-zameen-wrap {
+        text-align: center;
+        margin-top: 6px;
+        min-height: 22px;
+    }
+    .pt-zameen-link {
+        color: #8A6A3B !important;
+        font-size: 0.81rem !important;
+        font-weight: 600 !important;
+        text-decoration: none !important;
+        border-bottom: 1px solid rgba(176, 141, 87, 0.45);
+        padding-bottom: 1px;
+    }
+    .pt-zameen-link:hover {
+        color: #0F2A4A !important;
+        border-bottom-color: #0F2A4A;
+    }
+    .pt-carousel-dots {
+        display: flex;
+        justify-content: center;
+        align-items: center;
+        gap: 7px;
+        margin: 6px 0 12px 0;
+    }
+    .pt-dot {
+        width: 8px;
+        height: 8px;
+        border-radius: 50%;
+        background: #CBD5E1;
+        display: inline-block;
+    }
+    .pt-dot-active {
+        background: #0F2A4A;
+        width: 9px;
+        height: 9px;
     }
     @media (max-width: 700px) {
-        .pt-card-title { font-size: 1.18rem; }
-        .pt-card-price { font-size: 1.02rem; }
-        .pt-photo-placeholder { min-height: 110px; }
+        [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+            min-height: auto !important;
+        }
+        .pt-card-meta-block { min-height: auto; }
+        .pt-card-price { font-size: 1.04rem; }
     }
     </style>
     """,
@@ -2137,6 +2198,9 @@ with st.sidebar:
         st.session_state.landing_input = ""
         st.session_state.show_list_property_form = False
         st.session_state.listing_submitting = False
+        st.session_state.pop("active_gallery_dialog", None)
+        st.session_state.pop("gallery_photo_idx", None)
+        st.session_state.pop("gallery_fullscreen", None)
         st.session_state.chat_id = None
         st.session_state.chat_started_at = ""
         try:
@@ -2346,163 +2410,256 @@ def _format_card_price(prop: Dict[str, Any]) -> str:
     return price_str
 
 
+def _is_valid_zameen_url(url: Any) -> bool:
+    """Return True only when url is an https link pointing to zameen.com or a subdomain."""
+    raw = str(url or "").strip()
+    if not raw:
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    return parsed.scheme.lower() == "https" and (host == "zameen.com" or host.endswith(".zameen.com"))
+
+
+def _resolve_property_media(prop: Dict[str, Any]) -> Tuple[str, Optional[str], int]:
+    """Return (lookup_id, thumb_path_or_none, photo_count) using existing listings helpers."""
+    lid = str(prop.get("listing_id", "")).strip()
+    pid = str(prop.get("property_id", "")).strip()
+    for candidate_id in (lid, pid):
+        if not candidate_id:
+            continue
+        thumb = listings.get_listing_card_thumb(candidate_id)
+        gallery = [gp for gp in listings.get_listing_gallery_photos(candidate_id) if Path(gp).is_file()]
+        if thumb and Path(thumb).is_file():
+            return candidate_id, thumb, (len(gallery) if gallery else 1)
+        if gallery:
+            return candidate_id, gallery[0], len(gallery)
+    return "", None, 0
+
+
+def _read_image_data_uri(file_path: str) -> Optional[str]:
+    """Read an image file into a base64 data URI for clean object-fit: cover overlays."""
+    try:
+        p = Path(file_path)
+        if not p.is_file():
+            return None
+        ext = p.suffix.lower()
+        mime = "image/png" if ext == ".png" else "image/jpeg"
+        b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+        return f"data:{mime};base64,{b64}"
+    except Exception:
+        return None
+
+
 def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
-    """Render one responsive Prime Time property card with thumbnail, specs, gallery & booking trigger."""
+    """Render one fixed-height Prime Time property card inside the 3-card horizontal row."""
     pid = str(prop.get("property_id", "")).strip()
     area = str(prop.get("area", "")).strip()
     ptype = str(prop.get("type", "")).strip().lower()
     listing = str(prop.get("listing", "")).strip().lower()
-    lid = str(prop.get("listing_id", "")).strip()
-    thumb_path = listings.get_listing_card_thumb(lid) if lid else None
-    has_thumb = bool(thumb_path and Path(thumb_path).is_file())
-    gallery_key = f"gallery_open_{msg_idx}_{pid}"
+    listing_url = str(prop.get("listing_url", "")).strip()
+    lookup_id, thumb_path, photo_count = _resolve_property_media(prop)
+    data_uri = _read_image_data_uri(thumb_path) if thumb_path else None
+    has_photos = bool(data_uri)
     warn_key = f"book_area_warn_{msg_idx}_{pid}"
 
     with st.container(border=True):
         st.markdown('<div class="pt-buyer-card-marker"></div>', unsafe_allow_html=True)
-        col_img, col_info = st.columns([1.15, 2], gap="medium")
 
-        with col_img:
-            if has_thumb and thumb_path:
-                try:
-                    st.image(thumb_path, use_container_width=True)
-                except Exception:
-                    has_thumb = False
-            if not has_thumb:
-                st.markdown(
-                    '<div class="pt-photo-placeholder"><div>Photos coming soon</div></div>',
-                    unsafe_allow_html=True,
-                )
-
-        with col_info:
-            title_html = html_lib.escape(f"Property #{pid} · {area}" if area else f"Property #{pid}")
+        if has_photos and data_uri:
+            badge_cls = "pt-card-badge-overlay pt-card-badge-rent" if listing == "rent" else "pt-card-badge-overlay"
+            badge_label = html_lib.escape((listing or "listing").upper())
+            count_label = f"{photo_count} photo" if photo_count == 1 else f"{photo_count} photos"
             st.markdown(
-                '<div class="pt-card-head">'
-                f'<span class="pt-card-title">{title_html}</span>'
-                f'<span class="pt-badge-listing">{html_lib.escape(listing.upper() or "LISTING")}</span>'
-                f'<span class="pt-badge-type">{html_lib.escape(ptype.title() or "Property")}</span>'
-                '<span class="pt-badge-avail">Available</span>'
-                '</div>'
-                f'<div class="pt-card-price">{html_lib.escape(_format_card_price(prop))}</div>',
+                '<div class="pt-card-media-box">'
+                f'<img class="pt-card-media-img" src="{data_uri}" alt="Property {html_lib.escape(pid)}">'
+                f'<span class="{badge_cls}">{badge_label}</span>'
+                f'<span class="pt-card-photo-count">&#128247; {html_lib.escape(count_label)}</span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown(
+                '<div class="pt-photo-placeholder">'
+                '<div style="font-size:1.45rem;color:#B08D57;">&#127968;</div>'
+                '<div>Photos coming soon</div>'
+                '</div>',
                 unsafe_allow_html=True,
             )
 
-            spec_pills: List[str] = []
-            size_val = prop.get("size_sqft", "")
-            if str(size_val).strip():
-                try:
-                    spec_pills.append(f"{int(size_val):,} sq ft")
-                except (TypeError, ValueError):
-                    spec_pills.append(f"{size_val} sq ft")
-            beds_val = prop.get("bedrooms", "")
-            if str(beds_val).strip() and not (ptype == "plot" and str(beds_val).strip() == "0"):
-                spec_pills.append(f"{beds_val} Bed")
-            bath_val = prop.get("bathrooms", "")
-            if str(bath_val).strip():
-                spec_pills.append(f"{bath_val} Bath")
-            if spec_pills:
-                pills_html = "".join(
-                    f'<span class="pt-spec-pill">{html_lib.escape(sp)}</span>'
-                    for sp in spec_pills
-                )
-                st.markdown(f'<div class="pt-card-specs">{pills_html}</div>', unsafe_allow_html=True)
+        sub_parts = [f"Property #{pid}"]
+        if area:
+            sub_parts.append(area)
+        if ptype:
+            sub_parts.append(ptype.title())
+        subline = " · ".join(sub_parts)
 
-            if has_thumb:
-                b1, b2 = st.columns(2, gap="small")
-                with b1:
-                    is_open = bool(st.session_state.get(gallery_key))
-                    if st.button(
-                        "Hide Photos" if is_open else "View Photos",
-                        key=f"view_photos_{msg_idx}_{pid}",
-                        type="secondary",
-                        use_container_width=True,
-                    ):
-                        st.session_state[gallery_key] = not is_open
-                        st.rerun()
-                with b2:
-                    book_clicked = st.button(
-                        "Book a Viewing",
-                        key=f"book_card_{msg_idx}_{pid}",
-                        type="primary",
-                        use_container_width=True,
-                    )
-            else:
+        spec_pills: List[str] = []
+        size_val = prop.get("size_sqft", "")
+        if str(size_val).strip():
+            try:
+                spec_pills.append(f"{int(size_val):,} sq ft")
+            except (TypeError, ValueError):
+                spec_pills.append(f"{size_val} sq ft")
+        beds_val = prop.get("bedrooms", "")
+        if str(beds_val).strip() and not (ptype == "plot" and str(beds_val).strip() == "0"):
+            spec_pills.append(f"{beds_val} Bed")
+        bath_val = prop.get("bathrooms", "")
+        if str(bath_val).strip():
+            spec_pills.append(f"{bath_val} Bath")
+        pills_html = "".join(
+            f'<span class="pt-spec-pill">{html_lib.escape(sp)}</span>'
+            for sp in spec_pills
+        )
+
+        st.markdown(
+            '<div class="pt-card-meta-block">'
+            f'<div class="pt-card-price">{html_lib.escape(_format_card_price(prop))}</div>'
+            f'<div class="pt-card-subline" title="{html_lib.escape(subline)}">{html_lib.escape(subline)}</div>'
+            f'<div class="pt-card-specs">{pills_html}</div>'
+            '</div>',
+            unsafe_allow_html=True,
+        )
+
+        if has_photos:
+            b1, b2 = st.columns(2, gap="small")
+            with b1:
+                if st.button(
+                    "View Photos",
+                    key=f"view_photos_{msg_idx}_{pid}",
+                    type="secondary",
+                    use_container_width=True,
+                ):
+                    st.session_state["active_gallery_dialog"] = {
+                        "property_id": pid,
+                        "listing_id": lookup_id,
+                        "area": area,
+                        "type": ptype,
+                        "listing": listing,
+                        "listing_url": listing_url,
+                    }
+                    st.session_state["gallery_photo_idx"] = 0
+                    st.session_state["gallery_fullscreen"] = False
+                    st.rerun()
+            with b2:
                 book_clicked = st.button(
                     "Book a Viewing",
                     key=f"book_card_{msg_idx}_{pid}",
                     type="primary",
+                    use_container_width=True,
                 )
+        else:
+            book_clicked = st.button(
+                "Book a Viewing",
+                key=f"book_card_{msg_idx}_{pid}",
+                type="primary",
+                use_container_width=True,
+            )
 
-            if book_clicked:
-                covering = agent.agents_for_area(area) if area else []
-                if not covering:
-                    st.session_state[warn_key] = (
-                        f"No active agent currently covers {area or 'this area'}, "
-                        f"so viewings cannot be booked for Property {pid} right now."
-                    )
-                    st.rerun()
-                else:
-                    st.session_state.pop(warn_key, None)
-                    st.session_state["show_list_property_form"] = False
-                    if st.session_state.pending_action is not None or st.session_state.pending_checkpoint is not None:
-                        st.session_state.pending_action = None
-                        st.session_state.pending_submitting = None
-                        st.session_state.pending_checkpoint = None
-                        if st.session_state.chat_id:
-                            try:
-                                durable.save_web_checkpoint(st.session_state.chat_id, None)
-                            except Exception:
-                                pass
-                        if st.session_state.gemini_contents:
-                            last_turn = st.session_state.gemini_contents[-1]
-                            has_fc = any(
-                                getattr(p, "function_call", None) is not None
-                                for p in (getattr(last_turn, "parts", None) or [])
-                            )
-                            if getattr(last_turn, "role", None) == "model" and has_fc:
-                                st.session_state.gemini_contents.pop()
-                    book_prompt = f"I would like to book a viewing for Property {pid} in {area}."
-                    st.session_state.messages.append({"role": "user", "content": book_prompt})
-                    if not st.session_state.chat_id:
-                        st.session_state.chat_id = new_chat_id()
-                        st.session_state.chat_started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                    persist_chat()
-                    st.session_state.queued_prompt = book_prompt
-                    st.rerun()
+        if book_clicked:
+            covering = agent.agents_for_area(area) if area else []
+            if not covering:
+                st.session_state[warn_key] = (
+                    f"No active agent currently covers {area or 'this area'}, "
+                    f"so viewings cannot be booked for Property {pid} right now."
+                )
+                st.rerun()
+            else:
+                st.session_state.pop(warn_key, None)
+                st.session_state["show_list_property_form"] = False
+                if st.session_state.pending_action is not None or st.session_state.pending_checkpoint is not None:
+                    st.session_state.pending_action = None
+                    st.session_state.pending_submitting = None
+                    st.session_state.pending_checkpoint = None
+                    if st.session_state.chat_id:
+                        try:
+                            durable.save_web_checkpoint(st.session_state.chat_id, None)
+                        except Exception:
+                            pass
+                    if st.session_state.gemini_contents:
+                        last_turn = st.session_state.gemini_contents[-1]
+                        has_fc = any(
+                            getattr(p, "function_call", None) is not None
+                            for p in (getattr(last_turn, "parts", None) or [])
+                        )
+                        if getattr(last_turn, "role", None) == "model" and has_fc:
+                            st.session_state.gemini_contents.pop()
+                book_prompt = f"I would like to book a viewing for Property {pid} in {area}."
+                st.session_state.messages.append({"role": "user", "content": book_prompt})
+                if not st.session_state.chat_id:
+                    st.session_state.chat_id = new_chat_id()
+                    st.session_state.chat_started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                persist_chat()
+                st.session_state.queued_prompt = book_prompt
+                st.rerun()
+
+        if _is_valid_zameen_url(listing_url):
+            st.markdown(
+                f'<div class="pt-zameen-wrap">'
+                f'<a class="pt-zameen-link" href="{html_lib.escape(listing_url, quote=True)}" '
+                f'target="_blank" rel="noopener noreferrer">View on Zameen.com &#8599;</a>'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+        else:
+            st.markdown('<div class="pt-zameen-wrap"></div>', unsafe_allow_html=True)
 
         if st.session_state.get(warn_key):
             st.warning(st.session_state[warn_key])
-
-        if has_thumb and st.session_state.get(gallery_key):
-            gallery_paths = [gp for gp in listings.get_listing_gallery_photos(lid) if Path(gp).is_file()]
-            if not gallery_paths:
-                st.info("Photos coming soon.")
-            else:
-                for row_start in range(0, len(gallery_paths), 3):
-                    chunk = gallery_paths[row_start: row_start + 3]
-                    g_cols = st.columns(len(chunk), gap="small")
-                    for g_col, g_path in zip(g_cols, chunk):
-                        with g_col:
-                            st.image(g_path, use_container_width=True)
 
 
 def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
     cards = _collect_buyer_cards(msg)
     if not cards:
         return
-    limit_key = f"cards_limit_{msg_idx}"
-    limit = int(st.session_state.get(limit_key, 3) or 3)
-    for prop in cards[:limit]:
-        _render_single_buyer_card(prop, msg_idx)
-    if len(cards) > limit:
-        remaining = len(cards) - limit
-        if st.button(
-            f"Show more ({remaining} more)",
-            key=f"show_more_cards_{msg_idx}",
-            type="secondary",
-        ):
-            st.session_state[limit_key] = limit + 3
-            st.rerun()
+    per_page = 3
+    total_pages = (len(cards) + per_page - 1) // per_page
+    page_key = f"cards_page_{msg_idx}"
+    page = int(st.session_state.get(page_key, 0) or 0)
+    page = max(0, min(page, total_pages - 1))
+    st.session_state[page_key] = page
+    page_cards = cards[page * per_page: (page + 1) * per_page]
+
+    if total_pages > 1:
+        col_prev, col_mid, col_next = st.columns([0.55, 8.9, 0.55], vertical_alignment="center")
+        with col_prev:
+            if st.button(
+                "‹",
+                key=f"cards_prev_{msg_idx}",
+                disabled=(page <= 0),
+                help="Previous properties",
+                use_container_width=True,
+            ):
+                st.session_state[page_key] = max(0, page - 1)
+                st.rerun()
+        with col_mid:
+            grid_cols = st.columns(per_page, gap="medium")
+            for col_slot, prop in zip(grid_cols, page_cards):
+                with col_slot:
+                    _render_single_buyer_card(prop, msg_idx)
+        with col_next:
+            if st.button(
+                "›",
+                key=f"cards_next_{msg_idx}",
+                disabled=(page >= total_pages - 1),
+                help="Next properties",
+                use_container_width=True,
+            ):
+                st.session_state[page_key] = min(total_pages - 1, page + 1)
+                st.rerun()
+
+        dots_html = "".join(
+            f'<span class="pt-dot{" pt-dot-active" if i == page else ""}"></span>'
+            for i in range(total_pages)
+        )
+        st.markdown(f'<div class="pt-carousel-dots">{dots_html}</div>', unsafe_allow_html=True)
+    else:
+        grid_cols = st.columns(per_page, gap="medium")
+        for col_slot, prop in zip(grid_cols, page_cards):
+            with col_slot:
+                _render_single_buyer_card(prop, msg_idx)
 
 
 def _recent_user_uses_roman_urdu(messages: List[Dict[str, Any]]) -> bool:

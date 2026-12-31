@@ -6,6 +6,7 @@ Runs exclusively on temporary copies/directories; never touches real project dat
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import os
@@ -13,7 +14,8 @@ import shutil
 import tempfile
 import threading
 from pathlib import Path
-from typing import Dict, List
+from typing import Any, Dict, List
+from urllib.parse import urlparse
 
 from PIL import Image
 
@@ -255,13 +257,15 @@ def main() -> int:
         admin_src = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
         slack_src = (BASE_DIR / "slack_bot.py").read_text(encoding="utf-8")
         check(
-            "Owner listing prompt isolated to Web app.py; buyer cards & Super Admin Pending Listings wired",
+            "Owner listing prompt isolated to Web app.py; buyer carousel & Zameen link wired",
             "List My Property" not in inst_default
             and "List My Property" in inst_web
             and "allow_owner_listing=True" in app_src
             and "allow_owner_listing" not in slack_src
             and "Photos coming soon" in app_src
-            and "Show more" in app_src
+            and "pt-carousel-dots" in app_src
+            and "cards_page_" in app_src
+            and "View on Zameen.com" in app_src
             and "View Photos" in app_src
             and "Book a Viewing" in app_src
             and "_rebuild_search_tool_result" in app_src
@@ -383,6 +387,26 @@ def main() -> int:
             and "pending listings hain." in admin_src
             and "Aap Pending Listings tab se approve ya reject kar sakte hain." in admin_src
             and admin_src.count("Pending Listings (") >= 2,
+        )
+
+        # 16. Zameen URL validator unit test (extracted directly from app.py)
+        app_tree = ast.parse(app_src)
+        z_ns: Dict[str, Any] = {"Any": Any, "urlparse": urlparse}
+        for node in app_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_is_valid_zameen_url":
+                seg = ast.get_source_segment(app_src, node)
+                assert seg
+                exec(seg, z_ns)
+                break
+        z_fn = z_ns["_is_valid_zameen_url"]
+        check(
+            "_is_valid_zameen_url validates https zameen.com URLs only",
+            z_fn("https://www.zameen.com/sample/109") is True
+            and z_fn("https://zameen.com/property/1") is True
+            and z_fn("http://www.zameen.com/sample/109") is False
+            and z_fn("https://evilzameen.com/sample/109") is False
+            and z_fn("https://example.com") is False
+            and z_fn("") is False,
         )
 
     finally:
