@@ -116,6 +116,12 @@ def get_stdio_mcp_status() -> str:
 LOGO_PATH = Path(__file__).parent / "assets" / "logo.png"
 LOGO_URI = "data:image/png;base64," + base64.b64encode(LOGO_PATH.read_bytes()).decode()
 PT_AVATAR_URI = LOGO_URI  # chat avatar = company logo
+PLACEHOLDER_PHOTO_PATH = Path(__file__).parent / "assets" / "photos_coming_soon.png"
+PLACEHOLDER_PHOTO_URI = (
+    "data:image/png;base64," + base64.b64encode(PLACEHOLDER_PHOTO_PATH.read_bytes()).decode()
+    if PLACEHOLDER_PHOTO_PATH.is_file()
+    else ""
+)
 
 # Suggestions shown under the centered search bar (icon, label shown, prompt put in the search bar).
 # Clicking one only fills the search bar. The customer edits it and presses Enter.
@@ -138,6 +144,7 @@ st.markdown(
         background-color: #FFFFFF !important;
         font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif !important;
         color: #1B2430;
+        overflow-x: hidden !important;
     }
 
     /* Content column: centered, readable width, no big empty space at the top */
@@ -934,6 +941,11 @@ st.markdown(
     }
 
     /* ---------- Buyer property cards & owner listing form (Prime Time theme) ---------- */
+    [data-testid="stElementContainer"]:has(.pt-buyer-card-marker) {
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
     [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
         background: #FFFFFF !important;
         border: 1px solid #E3E7ED !important;
@@ -941,11 +953,38 @@ st.markdown(
         border-radius: 14px !important;
         padding: 12px 14px 14px 14px !important;
         margin: 6px 0 !important;
+        overflow: hidden !important;
         box-shadow: 0 4px 16px rgba(15, 42, 74, 0.06) !important;
-        min-height: 392px !important;
+        height: 100% !important;
         display: flex !important;
         flex-direction: column !important;
         justify-content: space-between !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) > div > [data-testid="stVerticalBlock"] {
+        gap: 0.5rem !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) [data-testid="stMarkdownContainer"] {
+        width: 100% !important;
+    }
+    @media (min-width: 701px) {
+        body:has(section[data-testid="stSidebar"][aria-expanded="false"]) [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            width: min(1200px, calc(100vw - 5.5rem)) !important;
+            max-width: none !important;
+            margin-left: 50% !important;
+            transform: translateX(-50%) !important;
+        }
+        body:has(section[data-testid="stSidebar"][aria-expanded="true"]) [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            width: min(1200px, calc(100vw - 21rem)) !important;
+            max-width: none !important;
+            margin-left: 50% !important;
+            transform: translateX(-50%) !important;
+        }
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            width: 100% !important;
+            max-width: 100% !important;
+            margin-left: 0 !important;
+            transform: none !important;
+        }
     }
     [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-listing-form-marker) {
         background: #FFFFFF !important;
@@ -971,61 +1010,46 @@ st.markdown(
     .pt-card-media-box {
         position: relative;
         width: 100%;
-        height: 175px;
-        border-radius: 10px;
+        aspect-ratio: 4 / 3;
         overflow: hidden;
-        background: #EEF2F7;
-        margin-bottom: 10px;
+        background: #F7F4EE;
+        margin: 0 0 4px 0;
+        border-radius: 10px;
     }
     .pt-card-media-img {
-        width: 100%;
-        height: 175px;
-        object-fit: cover;
-        display: block;
-    }
-    .pt-card-badge-overlay {
-        position: absolute;
-        top: 10px;
-        left: 10px;
-        background: #B08D57;
-        color: #FFFFFF;
-        font-size: 0.68rem;
-        font-weight: 700;
-        letter-spacing: 0.06em;
-        padding: 3px 10px;
-        border-radius: 999px;
-        text-transform: uppercase;
-        box-shadow: 0 2px 6px rgba(11, 31, 54, 0.25);
-    }
-    .pt-card-badge-rent {
-        background: #0F2A4A !important;
-        color: #F7F4EE !important;
+        width: 100% !important;
+        height: 100% !important;
+        max-width: none !important;
+        object-fit: cover !important;
+        object-position: center !important;
+        display: block !important;
     }
     .pt-card-photo-count {
         position: absolute;
-        bottom: 8px;
-        right: 8px;
-        background: rgba(15, 42, 74, 0.82);
+        bottom: 10px;
+        right: 10px;
+        background: rgba(15, 42, 74, 0.84);
         color: #FFFFFF;
-        font-size: 0.72rem;
+        font-size: 0.74rem;
         font-weight: 600;
-        padding: 3px 9px;
+        padding: 4px 10px;
         border-radius: 8px;
         backdrop-filter: blur(2px);
     }
     .pt-card-meta-block {
-        min-height: 104px;
+        min-height: 102px;
+        padding: 0;
     }
     .pt-card-price {
         font-family: 'Inter', sans-serif;
-        font-size: 1.15rem;
+        font-size: 1.18rem;
         font-weight: 800;
         color: #0F2A4A;
         line-height: 1.25;
-        margin: 0 0 3px 0;
+        margin: 2px 0 3px 0;
     }
     .pt-card-subline {
-        font-size: 0.83rem;
+        font-size: 0.85rem;
         color: #4A5568;
         font-weight: 500;
         margin-bottom: 8px;
@@ -1043,36 +1067,38 @@ st.markdown(
         background: #F7F4EE;
         border: 1px solid #E3E7ED;
         color: #1B2430;
-        font-size: 0.76rem;
+        font-size: 0.77rem;
         font-weight: 600;
         padding: 3px 8px;
         border-radius: 7px;
     }
     .pt-photo-placeholder {
         background: #F7F4EE;
-        border: 1px dashed #B08D57;
+        border: 1px solid #E3E7ED;
         border-radius: 10px;
-        height: 175px;
+        width: 100%;
+        aspect-ratio: 4 / 3;
         display: flex;
         flex-direction: column;
         align-items: center;
         justify-content: center;
-        gap: 6px;
         text-align: center;
-        padding: 12px;
-        color: #6B7685;
-        font-size: 0.86rem;
+        padding: 16px;
+        color: #0F2A4A;
+        font-size: 0.92rem;
         font-weight: 600;
-        margin-bottom: 10px;
+        margin: 0 0 4px 0;
+        box-sizing: border-box;
     }
     .pt-zameen-wrap {
         text-align: center;
-        margin-top: 6px;
+        margin-top: 4px;
+        padding: 0;
         min-height: 22px;
     }
     .pt-zameen-link {
         color: #8A6A3B !important;
-        font-size: 0.81rem !important;
+        font-size: 0.82rem !important;
         font-weight: 600 !important;
         text-decoration: none !important;
         border-bottom: 1px solid rgba(176, 141, 87, 0.45);
@@ -1087,7 +1113,7 @@ st.markdown(
         justify-content: center;
         align-items: center;
         gap: 7px;
-        margin: 6px 0 12px 0;
+        margin: 8px 0 12px 0;
     }
     .pt-dot {
         width: 8px;
@@ -1102,11 +1128,24 @@ st.markdown(
         height: 9px;
     }
     @media (max-width: 700px) {
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) {
+            flex-direction: column !important;
+            width: 100% !important;
+            max-width: 100% !important;
+            margin-left: 0 !important;
+            transform: none !important;
+            gap: 10px !important;
+        }
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker) > [data-testid="stColumn"] {
+            width: 100% !important;
+            flex: 1 1 100% !important;
+            min-width: 0 !important;
+        }
         [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
-            min-height: auto !important;
+            height: auto !important;
         }
         .pt-card-meta-block { min-height: auto; }
-        .pt-card-price { font-size: 1.04rem; }
+        .pt-card-price { font-size: 1.06rem; }
     }
 
     /* ---------- Gallery st.dialog (Prime Time theme) ---------- */
@@ -2541,21 +2580,24 @@ def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
         st.markdown('<div class="pt-buyer-card-marker"></div>', unsafe_allow_html=True)
 
         if has_photos and data_uri:
-            badge_cls = "pt-card-badge-overlay pt-card-badge-rent" if listing == "rent" else "pt-card-badge-overlay"
-            badge_label = html_lib.escape((listing or "listing").upper())
             count_label = f"{photo_count} photo" if photo_count == 1 else f"{photo_count} photos"
             st.markdown(
                 '<div class="pt-card-media-box">'
                 f'<img class="pt-card-media-img" src="{data_uri}" alt="Property {html_lib.escape(pid)}">'
-                f'<span class="{badge_cls}">{badge_label}</span>'
                 f'<span class="pt-card-photo-count">&#128247; {html_lib.escape(count_label)}</span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
+        elif PLACEHOLDER_PHOTO_URI:
+            st.markdown(
+                '<div class="pt-card-media-box">'
+                f'<img class="pt-card-media-img" src="{PLACEHOLDER_PHOTO_URI}" alt="Photos coming soon">'
                 '</div>',
                 unsafe_allow_html=True,
             )
         else:
             st.markdown(
                 '<div class="pt-photo-placeholder">'
-                '<div style="font-size:1.45rem;color:#B08D57;">&#127968;</div>'
                 '<div>Photos coming soon</div>'
                 '</div>',
                 unsafe_allow_html=True,

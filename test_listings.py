@@ -262,7 +262,9 @@ def main() -> int:
             and "List My Property" in inst_web
             and "allow_owner_listing=True" in app_src
             and "allow_owner_listing" not in slack_src
-            and "Photos coming soon" in app_src
+            and "assets" in app_src
+            and "photos_coming_soon.png" in app_src
+            and (BASE_DIR / "assets" / "photos_coming_soon.png").is_file()
             and "pt-carousel-dots" in app_src
             and "cards_page_" in app_src
             and "View on Zameen.com" in app_src
@@ -274,6 +276,11 @@ def main() -> int:
             and "gallery_fullscreen" in app_src
             and "gallery_photo_idx" in app_src
             and "_gallery_last_pid" in app_src
+            and "aspect-ratio: 4 / 3" in app_src
+            and "object-fit: cover" in app_src
+            and "object-position: center" in app_src
+            and "1200px" in app_src
+            and "pt-card-badge-overlay" not in app_src
             and "_rebuild_search_tool_result" in app_src
             and "Pending Listings" in admin_src
             and "include_owner=True" in admin_src,
