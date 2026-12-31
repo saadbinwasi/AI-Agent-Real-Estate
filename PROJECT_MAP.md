@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), plus Part D (Super Admin Panel cleanup: removed unused middle charts and bottom summary cards)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -113,7 +113,7 @@
 
 ### `admin.py` & `pages/admin.py`
 - `pages/admin.py` — Sets `TZ="Asia/Karachi"` and runs `admin.py` via `runpy.run_path`.
-- `admin.py` helpers: `fmt_time`, `fmt_date`, `is_off`, `fmt_hours`, `hours_count`, `env_key`, `_get_owner_password`, `_load_agent_auth`, `_save_agent_password`, `_verify_agent_password`, `covers`, `slot_datetime`, `load_log` (`viewings_log.csv`), `load_seen`/`save_seen` (`admin_seen.json`), `load_chat_seen`/`save_chat_seen` (`admin_chats_seen.json`), `empty_box`, `chat_state`, `chat_title`, `short_time`, `rich_text`, `_load_property_areas_map`, `_agent_areas_text`, `load_visible_chats`, `open_chat`, `render_chat_card`, `render_transcript`, `render_conversations`, `open_followup`, `render_followups`, `render_login` (uses `hmac.compare_digest` + 60s lockout, blocks deactivated agents), `render_super_admin_panel` (Owner-only executive KPI cards, weekly/area charts, guard alerts, queue summary, and add/edit/activate/deactivate tabs), `_load_recent_guard_alerts`, `render_dashboard`, `stat`.
+- `admin.py` helpers: `fmt_time`, `fmt_date`, `is_off`, `fmt_hours`, `hours_count`, `env_key`, `_get_owner_password`, `_load_agent_auth`, `_save_agent_password`, `_verify_agent_password`, `covers`, `slot_datetime`, `load_log` (`viewings_log.csv`), `load_seen`/`save_seen` (`admin_seen.json`), `load_chat_seen`/`save_chat_seen` (`admin_chats_seen.json`), `empty_box`, `chat_state`, `chat_title`, `short_time`, `rich_text`, `_load_property_areas_map`, `_agent_areas_text`, `load_visible_chats`, `open_chat`, `render_chat_card`, `render_transcript`, `render_conversations`, `open_followup`, `render_followups`, `render_login` (uses `hmac.compare_digest` + 60s lockout, blocks deactivated agents), `render_super_admin_panel` (Owner-only hero, 4 KPI cards, and add/edit/activate/deactivate tabs), `render_dashboard`, `stat`.
 
 ### `desk_server.py` & `desk_client.py`
 - `desk_server.py`:
