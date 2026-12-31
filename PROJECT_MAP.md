@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Last commit:** `eb7fc4e` (`Add Docker and docker-compose setup for local multi-service sync`)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -15,8 +15,8 @@
 
 ### Core Application & Server Files
 - `app.py` — Streamlit Customer Web App (`:8501`): bilingual (English & Roman Urdu) Gemini chat, Rule 4 confirmation cards, double-click button locking, durable session resume, and in-container `desk_server.py --stdio` MCP launcher.
-- `admin.py` — Streamlit Agent Console (`:8502`): per-agent password login, area-scoped `Upcoming bookings`, `Conversations`, `Follow-ups`, `Slots`, `Weekly schedule`, `My properties`, and `Notifications`.
-- `pages/admin.py` — Single-URL `/admin` wrapper for Streamlit Community Cloud (sets `TZ="Asia/Karachi"` and runs `admin.py` via `runpy.run_path`).
+- `admin.py` — Streamlit Agent & Super Admin Console (served on `:8501/admin` via `pages/admin.py`): Owner Super Admin panel (`Owner (Super Admin)`) + per-agent password login, area-scoped `Upcoming bookings`, `Conversations`, `Follow-ups`, `Slots`, `Weekly schedule`, `My properties`, and `Notifications`.
+- `pages/admin.py` — Single-URL `/admin` wrapper (sets `TZ="Asia/Karachi"` and runs `admin.py` via `runpy.run_path`).
 - `agent.py` — Core deterministic business logic & CSV data layer (properties, slots, bookings, cancellations, reschedules, `dry_run` pre-checks).
 - `brain.py` — Gemini function declarations, system prompt + 14-day calendar builder, retry/backoff (`call_gemini_with_retry`), reply cleaner, and CLI chat runner (`run_chat`).
 - `desk_server.py` — FastMCP server exposing 7 customer tools (`--http` Streamable HTTP with Bearer auth, `--stdio` in-app mode) and 2 staff-only tools (`--role staff --admin-key`).
@@ -217,13 +217,12 @@
 
 ## 7. How to Run, Test & Deploy
 - **Local (`uv`):**
-  - Customer Web: `uv run streamlit run app.py --server.port 8501`
-  - Admin Console: `uv run streamlit run admin.py --server.port 8502`
+  - Customer Web & Admin (`/admin`): `uv run streamlit run app.py --server.port 8501` (`http://localhost:8501` and `http://localhost:8501/admin`)
   - MCP HTTP Server: `uv run python desk_server.py --http`
   - Slack Bot: `uv run python slack_bot.py`
   - Follow-up Worker: `uv run python followup_worker.py` (or `--once`)
-- **Local Docker (3 synced services):** `docker compose up --build` (`desk-mcp`, `desk-web` + `/admin`, `desk-slack`) and `docker compose down`.
-- **Offline Tests:** `uv run python test_deploy_ready.py`, `test_ux_confirm_resume.py`, `test_durable.py`, `test_memory.py`, `test_followups.py`, `test_chat_areas.py`, `test_schedule_sync.py`, `test_rag.py`, `test_rag_hybrid.py`, `test_retry.py`, `guard_lab.py --all`, `test_desk_server.py`.
+- **Local Docker (3 synced services):** `docker compose up --build` (`desk-mcp`, `desk-web` with `/admin`, `desk-slack`) and `docker compose down`.
+- **Offline Tests:** `uv run python test_super_admin.py`, `test_deploy_ready.py`, `test_ux_confirm_resume.py`, `test_durable.py`, `test_memory.py`, `test_followups.py`, `test_chat_areas.py`, `test_schedule_sync.py`, `test_rag.py`, `test_rag_hybrid.py`, `test_retry.py`, `guard_lab.py --all`, `test_desk_server.py`.
 - **Deploy:**
   - **Streamlit Community Cloud:** Main file `app.py`, `/admin` via `pages/admin.py`, in-app `desk_server.py --stdio`.
   - **AWS EC2 + CI/CD:** `.github/workflows/ci-cd.yml` runs offline tests on `dev`/`main` and deploys to EC2 over SSH on `main`.
