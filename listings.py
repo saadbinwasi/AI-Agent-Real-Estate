@@ -15,9 +15,16 @@ import os
 import re
 import secrets
 import tempfile
+import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -63,6 +70,33 @@ MAX_PHOTO_BYTES = 5 * 1024 * 1024
 FULL_MAX_EDGE = 1600
 THUMB_MAX_EDGE = 800
 LISTING_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+_DECISION_THREAD_LOCK = threading.RLock()
+
+
+@contextmanager
+def _locked_decision_section() -> Iterator[None]:
+    """Serialize listing approve/reject transitions across threads and processes."""
+    with _DECISION_THREAD_LOCK:
+        LISTINGS_DATA_DIR.mkdir(parents=True, exist_ok=True)
+        lock_path = LISTINGS_DATA_DIR / ".decision.lock"
+        with open(lock_path, mode="a+", encoding="utf-8") as lock_file:
+            if fcntl is not None:
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                if fcntl is not None:
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+
+
+def area_covers(areas_text: str, prop_area: str) -> bool:
+    """Return True if semicolon-separated areas_text covers prop_area (matches agent.agents_for_area)."""
+    target = str(prop_area or "").strip().lower()
+    if not target:
+        return False
+    areas = [x.strip().lower() for x in str(areas_text or "").split(";") if x.strip()]
+    return any(target == x or target in x or x in target for x in areas)
 
 
 def _atomic_write_csv(path: Path, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
@@ -321,6 +355,13 @@ def submit_listing(
     if field_err or clean_fields is None:
         return {"status": "error", "message": field_err or "Invalid listing details."}
 
+    if not agent.agents_for_area(clean_fields["area"]):
+        return {
+            "status": "error",
+            "code": "no_active_agent",
+            "message": "We do not have an active agent covering this area right now.",
+        }
+
     prepared_photos, photo_err = _prepare_clean_image_variants(photos)
     if photo_err or not prepared_photos:
         return {"status": "error", "message": photo_err or "Invalid photos."}
@@ -429,6 +470,63 @@ def load_pending_listings(
     return result
 
 
+def load_pending_listings_for_areas(
+    areas_text: str,
+    status: Optional[str] = "pending",
+    include_owner: bool = True,
+) -> List[Dict[str, Any]]:
+    """
+    Filter pending listings by areas_text FIRST, then attach owner details ONLY for those matched IDs.
+    """
+    rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+    want_status = str(status or "").strip().lower()
+    filtered_rows: List[Dict[str, str]] = []
+    matched_ids: set[str] = set()
+
+    for r in rows:
+        row_status = str(r.get("status", "")).strip().lower()
+        if want_status and row_status != want_status:
+            continue
+        if not area_covers(areas_text, r.get("area", "")):
+            continue
+        lid = str(r.get("listing_id", "")).strip()
+        if lid:
+            matched_ids.add(lid)
+        filtered_rows.append(r)
+
+    owners_by_id: Dict[str, Dict[str, str]] = {}
+    if include_owner and matched_ids:
+        for o in _read_csv_rows(LISTING_OWNERS_CSV):
+            lid = str(o.get("listing_id", "")).strip()
+            if lid in matched_ids:
+                owners_by_id[lid] = o
+
+    result: List[Dict[str, Any]] = []
+    for r in filtered_rows:
+        item: Dict[str, Any] = dict(r)
+        if include_owner:
+            lid = str(r.get("listing_id", "")).strip()
+            owner = owners_by_id.get(lid, {})
+            item["owner_name"] = owner.get("owner_name", "")
+            item["owner_phone"] = owner.get("owner_phone", "")
+        result.append(item)
+    return result
+
+
+def find_orphaned_pending_listings(removed_agent_areas: str) -> List[Dict[str, Any]]:
+    """
+    Return pending listings in removed_agent_areas that now have no active covering agent.
+    Read-only: never modifies, approves, or rejects any listing.
+    """
+    pending = load_pending_listings(status="pending", include_owner=False)
+    orphaned: List[Dict[str, Any]] = []
+    for item in pending:
+        prop_area = str(item.get("area", "")).strip()
+        if area_covers(removed_agent_areas, prop_area) and not agent.agents_for_area(prop_area):
+            orphaned.append(item)
+    return orphaned
+
+
 def _next_property_id(properties: List[Dict[str, Any]]) -> str:
     numeric_ids = [
         int(str(p.get("property_id", "")).strip())
@@ -442,91 +540,110 @@ def _next_property_id(properties: List[Dict[str, Any]]) -> str:
     return str(candidate)
 
 
-def approve_listing(listing_id: str) -> Dict[str, Any]:
+def approve_listing(listing_id: str, allowed_areas: Optional[str] = None) -> Dict[str, Any]:
     """
     Approve a pending listing and append it to properties.csv with a unique property_id.
-    Owner contact info is never copied to properties.csv. Protected by durable.run_once.
+    Owner contact info is never copied to properties.csv. Re-checks pending status and optional
+    allowed_areas inside a lock so an approved/rejected listing cannot flip across sessions.
     """
     clean_id = _sanitize_listing_id(listing_id)
     if not clean_id:
         return {"status": "error", "message": "Invalid listing ID."}
 
-    def _do_approve() -> Dict[str, Any]:
+    with _locked_decision_section():
         rows = _read_csv_rows(PENDING_LISTINGS_CSV)
-        target = None
-        for r in rows:
-            if str(r.get("listing_id", "")).strip() == clean_id:
-                target = r
-                break
-        if target is None:
+        target_pre = next((r for r in rows if str(r.get("listing_id", "")).strip() == clean_id), None)
+        if target_pre is None:
             return {"status": "error", "message": f"Listing '{clean_id}' not found."}
-        if str(target.get("status", "")).strip().lower() != "pending":
-            return {"status": "error", "message": f"Listing '{clean_id}' is already {target.get('status')}."}
+        if allowed_areas is not None and not area_covers(allowed_areas, target_pre.get("area", "")):
+            return {"status": "error", "message": "This listing is no longer in your assigned areas."}
+        pre_status = str(target_pre.get("status", "")).strip().lower()
+        if pre_status == "rejected":
+            return {"status": "error", "message": f"Listing '{clean_id}' is already rejected and cannot be approved."}
 
-        props = agent.load_properties()
-        new_pid = _next_property_id(props)
-        props.append({
-            "property_id": new_pid,
-            "area": str(target.get("area", "")).strip(),
-            "type": str(target.get("type", "")).strip().lower(),
-            "listing": str(target.get("listing", "")).strip().lower(),
-            "bedrooms": int(target["bedrooms"]) if str(target.get("bedrooms", "")).strip().isdigit() else target.get("bedrooms", 0),
-            "price_pkr": int(target["price_pkr"]) if str(target.get("price_pkr", "")).strip().isdigit() else target.get("price_pkr", 0),
-            "status": "available",
-            "listing_url": "",
-            "size_sqft": int(target["size_sqft"]) if str(target.get("size_sqft", "")).strip().isdigit() else target.get("size_sqft", ""),
-            "bathrooms": int(target["bathrooms"]) if str(target.get("bathrooms", "")).strip().isdigit() else target.get("bathrooms", ""),
-            "listing_id": clean_id,
-        })
-        agent.save_properties(props)
+        def _do_approve() -> Dict[str, Any]:
+            fresh_rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+            target = next((r for r in fresh_rows if str(r.get("listing_id", "")).strip() == clean_id), None)
+            if target is None:
+                return {"status": "error", "message": f"Listing '{clean_id}' not found."}
+            if allowed_areas is not None and not area_covers(allowed_areas, target.get("area", "")):
+                return {"status": "error", "message": "This listing is no longer in your assigned areas."}
+            if str(target.get("status", "")).strip().lower() != "pending":
+                return {"status": "error", "message": f"Listing '{clean_id}' is already {target.get('status')}."}
 
-        target["status"] = "approved"
-        target["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        target["approved_property_id"] = new_pid
-        _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, rows)
+            props = agent.load_properties()
+            new_pid = _next_property_id(props)
+            props.append({
+                "property_id": new_pid,
+                "area": str(target.get("area", "")).strip(),
+                "type": str(target.get("type", "")).strip().lower(),
+                "listing": str(target.get("listing", "")).strip().lower(),
+                "bedrooms": int(target["bedrooms"]) if str(target.get("bedrooms", "")).strip().isdigit() else target.get("bedrooms", 0),
+                "price_pkr": int(target["price_pkr"]) if str(target.get("price_pkr", "")).strip().isdigit() else target.get("price_pkr", 0),
+                "status": "available",
+                "listing_url": "",
+                "size_sqft": int(target["size_sqft"]) if str(target.get("size_sqft", "")).strip().isdigit() else target.get("size_sqft", ""),
+                "bathrooms": int(target["bathrooms"]) if str(target.get("bathrooms", "")).strip().isdigit() else target.get("bathrooms", ""),
+                "listing_id": clean_id,
+            })
+            agent.save_properties(props)
 
-        return {
-            "status": "success",
-            "listing_id": clean_id,
-            "property_id": new_pid,
-            "message": f"Listing {clean_id} approved as Property {new_pid}.",
-        }
+            target["status"] = "approved"
+            target["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            target["approved_property_id"] = new_pid
+            _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, fresh_rows)
 
-    return durable.run_once(f"listing_approve:{clean_id}", _do_approve, ttl_seconds=86400)
+            return {
+                "status": "success",
+                "listing_id": clean_id,
+                "property_id": new_pid,
+                "message": f"Listing {clean_id} approved as Property {new_pid}.",
+            }
+
+        return durable.run_once(f"listing_approve:{clean_id}", _do_approve, ttl_seconds=86400)
 
 
-def reject_listing(listing_id: str) -> Dict[str, Any]:
+def reject_listing(listing_id: str, allowed_areas: Optional[str] = None) -> Dict[str, Any]:
     """
     Reject a pending listing without adding it to properties.csv.
-    Protected by durable.run_once against double clicks.
+    Re-checks pending status and optional allowed_areas inside a shared lock.
     """
     clean_id = _sanitize_listing_id(listing_id)
     if not clean_id:
         return {"status": "error", "message": "Invalid listing ID."}
 
-    def _do_reject() -> Dict[str, Any]:
+    with _locked_decision_section():
         rows = _read_csv_rows(PENDING_LISTINGS_CSV)
-        target = None
-        for r in rows:
-            if str(r.get("listing_id", "")).strip() == clean_id:
-                target = r
-                break
-        if target is None:
+        target_pre = next((r for r in rows if str(r.get("listing_id", "")).strip() == clean_id), None)
+        if target_pre is None:
             return {"status": "error", "message": f"Listing '{clean_id}' not found."}
-        if str(target.get("status", "")).strip().lower() != "pending":
-            return {"status": "error", "message": f"Listing '{clean_id}' is already {target.get('status')}."}
+        if allowed_areas is not None and not area_covers(allowed_areas, target_pre.get("area", "")):
+            return {"status": "error", "message": "This listing is no longer in your assigned areas."}
+        pre_status = str(target_pre.get("status", "")).strip().lower()
+        if pre_status == "approved":
+            return {"status": "error", "message": f"Listing '{clean_id}' is already approved and cannot be rejected."}
 
-        target["status"] = "rejected"
-        target["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, rows)
+        def _do_reject() -> Dict[str, Any]:
+            fresh_rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+            target = next((r for r in fresh_rows if str(r.get("listing_id", "")).strip() == clean_id), None)
+            if target is None:
+                return {"status": "error", "message": f"Listing '{clean_id}' not found."}
+            if allowed_areas is not None and not area_covers(allowed_areas, target.get("area", "")):
+                return {"status": "error", "message": "This listing is no longer in your assigned areas."}
+            if str(target.get("status", "")).strip().lower() != "pending":
+                return {"status": "error", "message": f"Listing '{clean_id}' is already {target.get('status')}."}
 
-        return {
-            "status": "success",
-            "listing_id": clean_id,
-            "message": f"Listing {clean_id} rejected.",
-        }
+            target["status"] = "rejected"
+            target["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, fresh_rows)
 
-    return durable.run_once(f"listing_reject:{clean_id}", _do_reject, ttl_seconds=86400)
+            return {
+                "status": "success",
+                "listing_id": clean_id,
+                "message": f"Listing {clean_id} rejected.",
+            }
+
+        return durable.run_once(f"listing_reject:{clean_id}", _do_reject, ttl_seconds=86400)
 
 
 def _ordered_photo_names(listing_id: str) -> List[str]:

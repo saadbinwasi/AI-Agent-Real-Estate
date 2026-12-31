@@ -11,6 +11,7 @@ import io
 import os
 import shutil
 import tempfile
+import threading
 from pathlib import Path
 from typing import Dict, List
 
@@ -77,6 +78,8 @@ def main() -> int:
         print(f"[{status}] {name}" + (f" ({detail})" if detail else ""))
 
     orig_props = agent.PROPERTIES_CSV
+    orig_agents = agent.AGENTS_CSV
+    orig_slots = agent.AGENT_SLOTS_CSV
     orig_data_dir = listings.LISTINGS_DATA_DIR
     orig_pending = listings.PENDING_LISTINGS_CSV
     orig_owners = listings.LISTING_OWNERS_CSV
@@ -86,7 +89,11 @@ def main() -> int:
     tmp_dir = Path(tempfile.mkdtemp(prefix="pt_listings_test_"))
     try:
         shutil.copy2(BASE_DIR / "properties.csv", tmp_dir / "properties.csv")
+        shutil.copy2(BASE_DIR / "agents.csv", tmp_dir / "agents.csv")
+        shutil.copy2(BASE_DIR / "agent_slots.csv", tmp_dir / "agent_slots.csv")
         agent.PROPERTIES_CSV = tmp_dir / "properties.csv"
+        agent.AGENTS_CSV = tmp_dir / "agents.csv"
+        agent.AGENT_SLOTS_CSV = tmp_dir / "agent_slots.csv"
         listings.LISTINGS_DATA_DIR = tmp_dir / "listings_data"
         listings.PENDING_LISTINGS_CSV = listings.LISTINGS_DATA_DIR / "pending_listings.csv"
         listings.LISTING_OWNERS_CSV = listings.LISTINGS_DATA_DIR / "listing_owners.csv"
@@ -262,8 +269,113 @@ def main() -> int:
             and "include_owner=True" in admin_src,
         )
 
+        # 10. Submit in an area with no active agent fails cleanly with zero disk writes
+        res_no_agent = listings.submit_listing(
+            "rent", "flat", "PECHS Block 2", 140000, 1200, 2, 2,
+            "Zoya Tariq", "03005559999",
+            [("pechs.jpg", valid_img)],
+            submit_token="tok_no_agent",
+        )
+        all_pending_now = listings.load_pending_listings(include_owner=True)
+        check(
+            "Submit in area with no active agent fails cleanly with zero CSV/upload writes",
+            res_no_agent["status"] == "error"
+            and res_no_agent.get("code") == "no_active_agent"
+            and all(r.get("area") != "PECHS Block 2" for r in all_pending_now)
+            and all(r.get("owner_name") != "Zoya Tariq" for r in all_pending_now),
+        )
+
+        # 11. Area-scoped pending loader filters by area first, then attaches owners ONLY for matched IDs
+        sub_clifton = listings.submit_listing(
+            "rent", "flat", "Clifton", 185000, 1450, 3, 2,
+            "Clifton Owner A", "03001110001",
+            [("clifton.jpg", valid_img)],
+            submit_token="tok_clifton_1",
+        )
+        sub_gulshan = listings.submit_listing(
+            "sale", "house", "Gulshan-e-Iqbal", 42000000, 2700, 4, 4,
+            "Gulshan Owner B", "03002220002",
+            [("gulshan.jpg", valid_img)],
+            submit_token="tok_gulshan_1",
+        )
+        clifton_lid = sub_clifton["listing_id"]
+        gulshan_lid = sub_gulshan["listing_id"]
+        hamza_pending = listings.load_pending_listings_for_areas("Clifton;DHA Phase 6;DHA Phase 7", status="pending", include_owner=True)
+        saad_pending = listings.load_pending_listings_for_areas("Gulshan-e-Iqbal;Gulistan-e-Jauhar", status="pending", include_owner=True)
+        check(
+            "Area-filtered pending listings attach owner PII ONLY for matching area IDs",
+            [r["listing_id"] for r in hamza_pending] == [clifton_lid]
+            and hamza_pending[0].get("owner_name") == "Clifton Owner A"
+            and "Gulshan Owner B" not in str(hamza_pending)
+            and [r["listing_id"] for r in saad_pending] == [gulshan_lid]
+            and saad_pending[0].get("owner_name") == "Gulshan Owner B"
+            and "Clifton Owner A" not in str(saad_pending),
+        )
+
+        # 12. Out-of-area allowed_areas rejected cleanly before any approve/reject
+        out_area_app = listings.approve_listing(clifton_lid, allowed_areas="Gulshan-e-Iqbal")
+        out_area_rej = listings.reject_listing(clifton_lid, allowed_areas="North Nazimabad")
+        still_pending = listings.load_pending_listings(status="pending")
+        check(
+            "Out-of-area approve/reject blocked and listing stays pending",
+            out_area_app["status"] == "error"
+            and out_area_rej["status"] == "error"
+            and any(r["listing_id"] == clifton_lid for r in still_pending),
+        )
+
+        # 13. Cross-transition blocked + concurrent two-session race approve vs reject
+        race_res: List[Dict[str, str]] = []
+        barrier = threading.Barrier(2)
+
+        def _race_approve() -> None:
+            barrier.wait()
+            race_res.append(("approve", listings.approve_listing(clifton_lid, allowed_areas="Clifton")["status"]))
+
+        def _race_reject() -> None:
+            barrier.wait()
+            race_res.append(("reject", listings.reject_listing(clifton_lid, allowed_areas="Clifton")["status"]))
+
+        t1 = threading.Thread(target=_race_approve)
+        t2 = threading.Thread(target=_race_reject)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        statuses_only = [s for _, s in race_res]
+        post_race_row = next(r for r in listings.load_pending_listings() if r["listing_id"] == clifton_lid)
+        cross_rej_after_app = listings.reject_listing(clifton_lid)
+        cross_app_after_rej = listings.approve_listing(rej_lid)
+        check(
+            "Concurrent approve vs reject allows exactly one winner and cross-transitions fail",
+            statuses_only.count("success") == 1
+            and statuses_only.count("error") == 1
+            and post_race_row["status"] in ("approved", "rejected")
+            and (cross_rej_after_app["status"] == "error" if post_race_row["status"] == "approved" else True)
+            and cross_app_after_rej["status"] == "error",
+            f"race={race_res}, final={post_race_row['status']}",
+        )
+
+        # 14. Deactivation succeeds with orphaned pending listings & find_orphaned_pending_listings detects them
+        sub_ayesha = listings.submit_listing(
+            "rent", "portion", "North Nazimabad", 75000, 1500, 3, 2,
+            "NN Owner C", "03003330003",
+            [("nn.jpg", valid_img)],
+            submit_token="tok_nn_orphan",
+        )
+        nn_lid = sub_ayesha["listing_id"]
+        deact_res = agent.deactivate_agent_safely("Ayesha")
+        orphaned = listings.find_orphaned_pending_listings("North Nazimabad;Bahadurabad")
+        check(
+            "Deactivation succeeds with orphaned pending listings and detects them without modifying status",
+            deact_res["status"] == "success"
+            and any(o["listing_id"] == nn_lid and o["area"] == "North Nazimabad" for o in orphaned)
+            and next(r["status"] for r in listings.load_pending_listings() if r["listing_id"] == nn_lid) == "pending",
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
+        agent.AGENTS_CSV = orig_agents
+        agent.AGENT_SLOTS_CSV = orig_slots
         listings.LISTINGS_DATA_DIR = orig_data_dir
         listings.PENDING_LISTINGS_CSV = orig_pending
         listings.LISTING_OWNERS_CSV = orig_owners

@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1 backend/image pipeline), plus Listings Part 2 (Web owner form, responsive buyer cards, Super Admin Pending Listings tab)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1), `f1d7dd7` (Listings Part 2), plus Hybrid Review Part 1 (no-agent submit guard, area-first pending loader, concurrent approve/reject lock, orphaned pending detector)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -142,7 +142,8 @@
 
 ### `listings.py`
 - Validation & image processing: `validate_listing_payload` (`0` bathrooms allowed only for `plot`), `_prepare_clean_image_variants` (JPG/PNG `<= 5 MB`, `Image.verify()`, `exif_transpose`, EXIF strip, `1600px` full + `800px` thumb under `uploads/<listing_id>/`).
-- Workflow & storage (`durable.run_once`): `submit_listing`, `load_pending_listings(status, include_owner)` (joins `listing_owners.csv` ONLY when `include_owner=True`), `approve_listing` (allocates unique `property_id` into `properties.csv` via `agent.save_properties`), `reject_listing`, `get_listing_card_thumb`, `get_listing_gallery_photos`.
+- Area coverage & isolation: `area_covers(areas_text, prop_area)`, `load_pending_listings(status, include_owner)`, `load_pending_listings_for_areas(areas_text, status, include_owner)` (filters pending rows by area FIRST, then attaches owner PII from `listing_owners.csv` ONLY for matched IDs), `find_orphaned_pending_listings(removed_agent_areas)`.
+- Concurrency-safe review & submission: `submit_listing` (checks `agent.agents_for_area(area)` and returns `code="no_active_agent"` with zero disk writes if uncovered; protected by `durable.run_once`), `_locked_decision_section` (`threading.RLock` + `fcntl.flock` lock file `.decision.lock`), `approve_listing(listing_id, allowed_areas=None)` and `reject_listing(listing_id, allowed_areas=None)` (re-read CSV inside lock, re-check `status == "pending"` + optional `allowed_areas`, block cross-decisions between sessions, and protect via `durable.run_once`), `get_listing_card_thumb`, `get_listing_gallery_photos`.
 
 ### `followups.py` & `followup_worker.py`
 - `followups.py`: time/quiet helpers (`get_timezone`, `now_karachi`, `parse_timestamp`, `format_timestamp`, `get_followup_after_hours`, `_parse_hhmm`, `in_quiet_window`, `next_quiet_end`), area/sanitization (`covers_area`, `parse_areas_field`, `sanitize_followup_text`), atomic CSV queue (`_read_queue_unlocked`, `_write_queue_unlocked`, `_append_log_unlocked`, `load_followups`, `generate_followup_id`, `enqueue_draft`, `load_visible_followups`, `approve_followup`, `reject_followup`, `transition_approved_item`), eligibility & recheck (`_load_properties_by_id`, `_load_agent_areas_list`, `extract_shown_property_ids`, `_chat_has_booking`, `customer_has_future_booking`, `is_opt_out_text`, `chat_has_opt_out`, `contact_has_opted_out`, `forget_contact_followups`, `mark_slack_opt_out`, `record_send_failure`, `chat_has_guard_or_ai_error`, `_assistant_showed_options_or_asked`, `_customer_replied_after_draft`, `evaluate_chat_eligibility`, `recheck_before_send`, `get_chat_by_id`). Reads/writes `followups.csv`, `followup_log.csv`.
