@@ -35,6 +35,7 @@ jobs:
           export DURABLE_STATE_DIR="$TMP_STATE"
           export RAG_NO_EMBEDDINGS=1
           uv run python test_deploy_ready.py
+          uv run python test_super_admin.py
           uv run python test_ux_confirm_resume.py
           uv run python test_durable.py
           uv run python test_memory.py

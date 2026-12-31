@@ -26,11 +26,13 @@ The "Conversations" tab shows the customer chats saved by app.py in chat_logs/
 
 import base64
 import csv
+import hashlib
 import hmac
 import html as html_lib
 import json
 import os
 import re
+import secrets
 import time
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -40,11 +42,16 @@ from dotenv import load_dotenv
 
 from agent import (
     BASE_DIR,
+    activate_agent,
+    add_agent,
+    deactivate_agent_safely,
     ensure_slots,
+    is_agent_active,
     load_agents,
     load_properties,
     load_slots,
     make_property_name,
+    update_agent,
 )
 from chat_log import chat_areas, load_chats
 from followups import (
@@ -60,6 +67,8 @@ load_dotenv(BASE_DIR / ".env")
 VIEWINGS_LOG_CSV = BASE_DIR / "viewings_log.csv"
 SEEN_FILE = BASE_DIR / "admin_seen.json"
 CHAT_SEEN_FILE = BASE_DIR / "admin_chats_seen.json"
+AGENT_AUTH_FILE = BASE_DIR / "agent_auth.json"
+OWNER_ACCOUNT = "Owner (Super Admin)"
 CHAT_REFRESH_SECONDS = 5   # the Conversations tab re-reads chat_logs/ this often
 LOGO_PATH = BASE_DIR / "assets" / "logo.png"
 DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
@@ -355,6 +364,61 @@ def hours_count(sched: str) -> int:
 def env_key(agent_name: str) -> str:
     """Hamza -> ADMIN_PASS_HAMZA"""
     return "ADMIN_PASS_" + re.sub(r"[^A-Z0-9]+", "_", agent_name.strip().upper())
+
+
+def _get_owner_password() -> str:
+    return (os.getenv("SUPER_ADMIN_PASS") or os.getenv("ADMIN_PASS_OWNER") or "").strip()
+
+
+def _load_agent_auth() -> Dict[str, Dict[str, str]]:
+    if not AGENT_AUTH_FILE.exists():
+        return {}
+    try:
+        data = json.loads(AGENT_AUTH_FILE.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_agent_password(agent_name: str, password: str) -> None:
+    clean_name = agent_name.strip().lower()
+    if not clean_name or not password:
+        return
+    auth = _load_agent_auth()
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), 120_000).hex()
+    auth[clean_name] = {"salt": salt, "hash": digest}
+    AGENT_AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
+
+
+def _verify_agent_password(
+    agent_name: str,
+    password: str,
+    agent_row: Optional[Dict[str, Any]] = None,
+) -> tuple[bool, str]:
+    """Verify active agent password: env ADMIN_PASS_<AGENT> first, then agent_auth.json fallback."""
+    if agent_row is not None and not is_agent_active(agent_row):
+        return False, "This agent account is currently deactivated. Contact the Super Admin."
+
+    expected = os.getenv(env_key(agent_name), "")
+    if expected:
+        if hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+            return True, ""
+        return False, "Wrong password. Please try again."
+
+    rec = _load_agent_auth().get(agent_name.strip().lower())
+    if isinstance(rec, dict) and rec.get("salt") and rec.get("hash"):
+        cand = hashlib.pbkdf2_hmac(
+            "sha256",
+            password.encode("utf-8"),
+            str(rec["salt"]).encode("utf-8"),
+            120_000,
+        ).hex()
+        if hmac.compare_digest(cand.encode("utf-8"), str(rec["hash"]).encode("utf-8")):
+            return True, ""
+        return False, "Wrong password. Please try again."
+
+    return False, f"No password is set for {agent_name} yet. Add {env_key(agent_name)} to the .env file."
 
 
 def covers(areas_text: str, prop_area: str) -> bool:
@@ -785,7 +849,8 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
             unsafe_allow_html=True,
         )
         with st.form("login_form"):
-            name = st.selectbox("Agent", [a["agent_name"].strip() for a in agents])
+            options = [OWNER_ACCOUNT] + [a["agent_name"].strip() for a in agents]
+            name = st.selectbox("Account", options)
             password = st.text_input("Password", type="password")
             go = st.form_submit_button("Sign in", type="primary", use_container_width=True)
 
@@ -795,15 +860,39 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
             if locked_until > now:
                 st.error(f"Too many wrong attempts. Please wait {int(locked_until - now) + 1} seconds.")
                 return
-            expected = os.getenv(env_key(name), "")
-            if not expected:
-                st.error(f"No password is set for {name} yet. Add {env_key(name)} to the .env file.")
-            elif hmac.compare_digest(password.encode("utf-8"), expected.encode("utf-8")):
+
+            if name == OWNER_ACCOUNT:
+                owner_pass = _get_owner_password()
+                if not owner_pass:
+                    st.error("No Super Admin password is set. Add SUPER_ADMIN_PASS or ADMIN_PASS_OWNER to .env / Secrets.")
+                    return
+                if hmac.compare_digest(password.encode("utf-8"), owner_pass.encode("utf-8")):
+                    st.session_state.admin_agent = OWNER_ACCOUNT
+                    st.session_state.fail_count = 0
+                    st.rerun()
+                else:
+                    fails = st.session_state.get("fail_count", 0) + 1
+                    st.session_state.fail_count = fails
+                    if fails >= MAX_FAILS:
+                        st.session_state.lock_until = now + LOCK_SECONDS
+                        st.session_state.fail_count = 0
+                        st.error(f"Too many wrong attempts. Sign-in is locked for {LOCK_SECONDS} seconds.")
+                    else:
+                        st.error("Wrong password. Please try again.")
+                return
+
+            agent_row = next((a for a in agents if a["agent_name"].strip() == name), None)
+            ok, err_msg = _verify_agent_password(name, password, agent_row)
+            if ok:
                 st.session_state.admin_agent = name
                 st.session_state.pop("sel_chat", None)
                 st.session_state.pop("sel_followup", None)
                 st.session_state.fail_count = 0
                 st.rerun()
+            elif agent_row is not None and not is_agent_active(agent_row):
+                st.error(err_msg)
+            elif "No password is set" in err_msg:
+                st.error(err_msg)
             else:
                 fails = st.session_state.get("fail_count", 0) + 1
                 st.session_state.fail_count = fails
@@ -812,7 +901,7 @@ def render_login(agents: List[Dict[str, Any]]) -> None:
                     st.session_state.fail_count = 0
                     st.error(f"Too many wrong attempts. Sign-in is locked for {LOCK_SECONDS} seconds.")
                 else:
-                    st.error("Wrong password. Please try again.")
+                    st.error(err_msg)
 
 
 # ==============================================================================
@@ -1114,6 +1203,150 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 
 
 # ==============================================================================
+# Super Admin Panel (Owner only)
+# ==============================================================================
+
+def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
+    logo = f'<div class="hero-logo-wrap"><img src="{LOGO_URI}"></div>' if LOGO_URI else ""
+    st.markdown(
+        '<div class="hero-card"><div class="hero-main">'
+        f'{logo}<div class="hero-left">'
+        '<div class="hero-eyebrow">Prime Time Properties</div>'
+        '<div class="hero-title">Super Admin Panel</div>'
+        '<div class="hero-gold-line"></div>'
+        '<div class="hero-pills"><span class="area-pill">Owner Access</span></div>'
+        '</div></div></div>',
+        unsafe_allow_html=True,
+    )
+
+    c1, c2, _ = st.columns([1.2, 1.2, 6])
+    with c1:
+        if st.button("Refresh", use_container_width=True):
+            st.rerun()
+    with c2:
+        if st.button("Log out", use_container_width=True):
+            st.session_state.pop("admin_agent", None)
+            st.rerun()
+
+    st.subheader("All Agents Overview")
+    overview_rows = []
+    for a in agents:
+        row = {
+            "Agent Name": a.get("agent_name", "").strip(),
+            "Status": "Active" if is_agent_active(a) else "Inactive",
+            "Areas": a.get("areas", "").strip(),
+        }
+        for d in DAYS:
+            row[d] = a.get(d, "off").strip() or "off"
+        overview_rows.append(row)
+    st.dataframe(overview_rows, use_container_width=True, hide_index=True)
+
+    if st.session_state.get("super_admin_notice"):
+        st.success(st.session_state.pop("super_admin_notice"))
+    if st.session_state.get("super_admin_reassigned"):
+        reassigned = st.session_state.pop("super_admin_reassigned")
+        lines = [
+            f"- {r['customer_name']}, Property {r['property_id']}, {r['viewing_time']}: "
+            f"{r['old_agent']} -> {r['new_agent']}. Please inform the customer."
+            for r in reassigned
+        ]
+        st.warning("Reassigned upcoming bookings (please inform customers):\n" + "\n".join(lines))
+    if st.session_state.get("super_admin_secret_snippet"):
+        snippet = st.session_state.pop("super_admin_secret_snippet")
+        st.info("Add this to `.env` / Streamlit Secrets so the new agent's password persists across redeploys:")
+        st.code(snippet, language="toml")
+
+    tab_add, tab_edit, tab_status = st.tabs(["Add New Agent", "Edit Agent Details", "Activate / Deactivate"])
+
+    with tab_add:
+        with st.form("add_agent_form"):
+            new_name = st.text_input("Agent Name", placeholder="e.g. Bilal")
+            new_areas = st.text_input("Areas (semicolon-separated)", placeholder="e.g. Clifton;DHA Phase 6")
+            cols = st.columns(7)
+            new_sched = {}
+            for idx, d in enumerate(DAYS):
+                default_val = "off" if d == "Sun" else "10:00-19:00"
+                new_sched[d] = cols[idx].text_input(d, value=default_val, key=f"add_sched_{d}")
+            new_pass = st.text_input("Initial Password", type="password")
+            add_go = st.form_submit_button("Add Agent", type="primary")
+
+        if add_go:
+            if not new_pass.strip():
+                st.error("Initial Password is required for a new agent.")
+            else:
+                res = add_agent(new_name, new_areas, new_sched, active=True)
+                if res["status"] != "success":
+                    st.error(res["message"])
+                else:
+                    _save_agent_password(new_name, new_pass.strip())
+                    st.session_state["super_admin_notice"] = f"Agent '{new_name.strip()}' added successfully."
+                    st.session_state["super_admin_secret_snippet"] = f'{env_key(new_name)} = "{new_pass.strip()}"'
+                    st.rerun()
+
+    with tab_edit:
+        if not agents:
+            empty_box("No agents found in agents.csv.")
+        else:
+            agent_names = [a["agent_name"].strip() for a in agents]
+            sel_edit = st.selectbox("Select Agent to Edit", agent_names, key="edit_agent_select")
+            cur_row = next(a for a in agents if a["agent_name"].strip() == sel_edit)
+            with st.form(f"edit_agent_form_{sel_edit}"):
+                edit_areas = st.text_input("Areas (semicolon-separated)", value=cur_row.get("areas", ""))
+                cols = st.columns(7)
+                edit_sched = {}
+                for idx, d in enumerate(DAYS):
+                    edit_sched[d] = cols[idx].text_input(
+                        d,
+                        value=cur_row.get(d, "off") or "off",
+                        key=f"edit_{sel_edit}_{d}",
+                    )
+                edit_go = st.form_submit_button("Save Changes", type="primary")
+
+            if edit_go:
+                res = update_agent(sel_edit, edit_areas, edit_sched)
+                if res["status"] != "success":
+                    st.error(res["message"])
+                else:
+                    st.session_state["super_admin_notice"] = f"Updated details for '{sel_edit}'."
+                    st.rerun()
+
+    with tab_status:
+        if not agents:
+            empty_box("No agents found in agents.csv.")
+        else:
+            agent_names = [a["agent_name"].strip() for a in agents]
+            sel_status = st.selectbox("Select Agent", agent_names, key="status_agent_select")
+            sel_row = next(a for a in agents if a["agent_name"].strip() == sel_status)
+            currently_active = is_agent_active(sel_row)
+            st.write(f"Current status: **{'Active' if currently_active else 'Inactive'}**")
+
+            if currently_active:
+                if st.button(f"Deactivate {sel_status}", type="primary"):
+                    res = deactivate_agent_safely(sel_status)
+                    if res["status"] == "blocked":
+                        st.error(res["message"])
+                        for u in res.get("unassigned", []):
+                            st.write(
+                                f"- {u['customer_name']} | Property {u['property_id']} | {u['viewing_time']}"
+                            )
+                    elif res["status"] == "success":
+                        st.session_state["super_admin_notice"] = f"Agent '{sel_status}' deactivated."
+                        if res.get("reassigned"):
+                            st.session_state["super_admin_reassigned"] = res["reassigned"]
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not deactivate agent."))
+            else:
+                if st.button(f"Reactivate {sel_status}", type="primary"):
+                    res = activate_agent(sel_status)
+                    if res["status"] == "success":
+                        st.session_state["super_admin_notice"] = f"Agent '{sel_status}' reactivated."
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not reactivate agent."))
+
+
+# ==============================================================================
 # Entry
 # ==============================================================================
 
@@ -1123,7 +1356,15 @@ except Exception as exc:
     st.error(f"Could not read agents.csv: {exc}")
     st.stop()
 
-if st.session_state.get("admin_agent"):
-    render_dashboard(st.session_state["admin_agent"], AGENTS)
+current_user = st.session_state.get("admin_agent")
+if current_user == OWNER_ACCOUNT:
+    render_super_admin_panel(AGENTS)
+elif current_user:
+    cur_row = next((a for a in AGENTS if a["agent_name"].strip() == current_user), None)
+    if cur_row is None or not is_agent_active(cur_row):
+        st.session_state.pop("admin_agent", None)
+        render_login(AGENTS)
+    else:
+        render_dashboard(current_user, AGENTS)
 else:
     render_login(AGENTS)

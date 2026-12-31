@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Dict, List
 
 import agent
+import admin
 
 BASE_DIR = Path(__file__).resolve().parent
 
@@ -74,7 +75,10 @@ def main() -> int:
     orig_slots = agent.AGENT_SLOTS_CSV
     orig_viewings = agent.VIEWINGS_CSV
     orig_alerts = agent.STAFF_ALERTS_LOG
+    orig_auth = admin.AGENT_AUTH_FILE
     orig_state = os.environ.get("DURABLE_STATE_DIR")
+    orig_owner_pass = os.environ.get("SUPER_ADMIN_PASS")
+    orig_bilal_pass = os.environ.get("ADMIN_PASS_BILAL")
 
     try:
         # Seed isolated temp CSVs
@@ -100,7 +104,10 @@ def main() -> int:
         agent.AGENT_SLOTS_CSV = tmp_dir / "agent_slots.csv"
         agent.VIEWINGS_CSV = tmp_dir / "viewings.csv"
         agent.STAFF_ALERTS_LOG = tmp_dir / "staff_alerts.log"
+        admin.AGENT_AUTH_FILE = tmp_dir / "agent_auth.json"
         os.environ["DURABLE_STATE_DIR"] = str(tmp_dir / "state")
+        os.environ["SUPER_ADMIN_PASS"] = "owner-secret-123"
+        os.environ.pop("ADMIN_PASS_BILAL", None)
 
         agent.ensure_slots(14)
 
@@ -215,12 +222,40 @@ def main() -> int:
             f"restored={len(ayesha_slots_restored)}, dry={r_dry_ok['status']}",
         )
 
+        # 8. Admin auth fallback (agent_auth.json), env priority, owner password, and deactivated login block
+        admin._save_agent_password("Bilal", "bilal-fallback-pass")
+        bilal_row = next(a for a in agent.load_agents() if a["agent_name"] == "Bilal")
+        ok_fb, _ = admin._verify_agent_password("Bilal", "bilal-fallback-pass", bilal_row)
+        bad_fb, _ = admin._verify_agent_password("Bilal", "wrong", bilal_row)
+        ok_deact_login, msg_deact = admin._verify_agent_password("Bilal", "bilal-fallback-pass", {**bilal_row, "active": "false"})
+        os.environ["ADMIN_PASS_BILAL"] = "env-override-pass"
+        ok_env_prio, _ = admin._verify_agent_password("Bilal", "env-override-pass", {**bilal_row, "active": "true"})
+        bad_fb_after_env, _ = admin._verify_agent_password("Bilal", "bilal-fallback-pass", {**bilal_row, "active": "true"})
+        check(
+            "Admin auth: owner pass, fallback hash, env priority, and deactivated block",
+            admin._get_owner_password() == "owner-secret-123"
+            and not ok_fb  # bilal_row is currently inactive after step 6
+            and not bad_fb
+            and not ok_deact_login and "deactivated" in msg_deact.lower()
+            and ok_env_prio
+            and not bad_fb_after_env,
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents
         agent.AGENT_SLOTS_CSV = orig_slots
         agent.VIEWINGS_CSV = orig_viewings
         agent.STAFF_ALERTS_LOG = orig_alerts
+        admin.AGENT_AUTH_FILE = orig_auth
+        if orig_owner_pass is None:
+            os.environ.pop("SUPER_ADMIN_PASS", None)
+        else:
+            os.environ["SUPER_ADMIN_PASS"] = orig_owner_pass
+        if orig_bilal_pass is None:
+            os.environ.pop("ADMIN_PASS_BILAL", None)
+        else:
+            os.environ["ADMIN_PASS_BILAL"] = orig_bilal_pass
         if orig_state is None:
             os.environ.pop("DURABLE_STATE_DIR", None)
         else:

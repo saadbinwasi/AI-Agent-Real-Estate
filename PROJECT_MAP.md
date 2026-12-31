@@ -113,7 +113,7 @@
 
 ### `admin.py` & `pages/admin.py`
 - `pages/admin.py` — Sets `TZ="Asia/Karachi"` and runs `admin.py` via `runpy.run_path`.
-- `admin.py` helpers: `fmt_time`, `fmt_date`, `is_off`, `fmt_hours`, `hours_count`, `env_key`, `covers`, `slot_datetime`, `load_log` (`viewings_log.csv`), `load_seen`/`save_seen` (`admin_seen.json`), `load_chat_seen`/`save_chat_seen` (`admin_chats_seen.json`), `empty_box`, `chat_state`, `chat_title`, `short_time`, `rich_text`, `_load_property_areas_map`, `_agent_areas_text`, `load_visible_chats`, `open_chat`, `render_chat_card`, `render_transcript`, `render_conversations`, `open_followup`, `render_followups`, `render_login` (uses `hmac.compare_digest` + 60s lockout), `render_dashboard`, `stat`.
+- `admin.py` helpers: `fmt_time`, `fmt_date`, `is_off`, `fmt_hours`, `hours_count`, `env_key`, `_get_owner_password`, `_load_agent_auth`, `_save_agent_password`, `_verify_agent_password`, `covers`, `slot_datetime`, `load_log` (`viewings_log.csv`), `load_seen`/`save_seen` (`admin_seen.json`), `load_chat_seen`/`save_chat_seen` (`admin_chats_seen.json`), `empty_box`, `chat_state`, `chat_title`, `short_time`, `rich_text`, `_load_property_areas_map`, `_agent_areas_text`, `load_visible_chats`, `open_chat`, `render_chat_card`, `render_transcript`, `render_conversations`, `open_followup`, `render_followups`, `render_login` (uses `hmac.compare_digest` + 60s lockout, blocks deactivated agents), `render_super_admin_panel` (Owner-only overview table, add/edit/activate/deactivate UI), `render_dashboard`, `stat`.
 
 ### `desk_server.py` & `desk_client.py`
 - `desk_server.py`:
@@ -192,6 +192,7 @@
 - `DESK_HOST`
 - `DESK_PORT`
 - `DESK_SERVER_URL`
+- `SUPER_ADMIN_PASS` / `ADMIN_PASS_OWNER`
 - `ADMIN_PASS_<AGENT>` (e.g., `ADMIN_PASS_HAMZA`, `ADMIN_PASS_SAAD`, `ADMIN_PASS_AYESHA`)
 - `TZ`
 - `DESK_GUARDS`
@@ -232,6 +233,6 @@
 ## 8. Known Limitations & TODOs
 - **CSV storage:** Uses local CSV/JSON files (`viewings.csv`, `agent_slots.csv`, `chat_logs/`); Streamlit Community Cloud resets container disk on sleep/redeploy (AWS EC2 or Docker persists data).
 - **WhatsApp & Calendar:** No WhatsApp Cloud API channel or two-way Google Calendar sync yet.
-- **No Super Admin UI yet:** Adding/editing/deactivating agents requires editing `agents.csv` and `.env` manually.
+- **Super Admin UI implemented in `admin.py`:** Owner can view all agents, add/edit agents, and safely deactivate/reactivate agents; newly added agents also store a fallback hash in gitignored `agent_auth.json` alongside an `ADMIN_PASS_<NAME>` snippet for `.env` / Secrets.
 - **Pre-existing `test_schedule_sync.py` sensitivity:** Can fail locally if `agent_slots.csv` already has a real booking on the upcoming Sunday slot asserted by the test.
 - **`test_memory.py`:** `unknown` if any other edge cases exist beyond the updated `dry_run` + `YES` flow (passes `7/7` offline).
