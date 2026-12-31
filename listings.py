@@ -262,7 +262,7 @@ def _prepare_clean_image_variants(
     return prepared, None
 
 
-def validate_listing_payload(
+def _validate_core_property_fields(
     listing: str,
     prop_type: str,
     area: str,
@@ -270,10 +270,8 @@ def validate_listing_payload(
     size_sqft: Any,
     bedrooms: Any,
     bathrooms: Any,
-    owner_name: str,
-    owner_phone: str,
 ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-    """Validate non-photo owner listing fields and normalize values."""
+    """Validate core property specs shared by owner submissions and direct agent additions."""
     clean_listing = str(listing or "").strip().lower()
     if clean_listing not in ALLOWED_LISTINGS:
         return None, "Listing type must be 'rent' or 'sale'."
@@ -286,18 +284,26 @@ def validate_listing_payload(
     if len(clean_area) < 2:
         return None, "Area is required."
 
+    if isinstance(price_pkr, bool):
+        return None, "Price (PKR) must be a whole number."
     price_val, err = _parse_int_field(price_pkr, "Price (PKR)")
     if err or price_val is None or price_val <= 0:
         return None, err or "Price (PKR) must be greater than 0."
 
+    if isinstance(size_sqft, bool):
+        return None, "Size (sq ft) must be a whole number."
     size_val, err = _parse_int_field(size_sqft, "Size (sq ft)")
     if err or size_val is None or size_val <= 0:
         return None, err or "Size (sq ft) must be greater than 0."
 
+    if isinstance(bedrooms, bool):
+        return None, "Bedrooms must be a whole number."
     bed_val, err = _parse_int_field(bedrooms, "Bedrooms")
     if err or bed_val is None or bed_val < 0:
         return None, err or "Bedrooms must be 0 or more."
 
+    if isinstance(bathrooms, bool):
+        return None, "Bathrooms must be a whole number."
     bath_val, err = _parse_int_field(bathrooms, "Bathrooms")
     if err or bath_val is None:
         return None, err or "Bathrooms must be a whole number."
@@ -306,6 +312,41 @@ def validate_listing_payload(
             return None, "Bathrooms must be 0 or more for a plot."
     elif bath_val < 1:
         return None, "Bathrooms must be at least 1 (0 is allowed only for plots)."
+
+    return {
+        "listing": clean_listing,
+        "type": clean_type,
+        "area": clean_area,
+        "price_pkr": price_val,
+        "size_sqft": size_val,
+        "bedrooms": bed_val,
+        "bathrooms": bath_val,
+    }, None
+
+
+def validate_listing_payload(
+    listing: str,
+    prop_type: str,
+    area: str,
+    price_pkr: Any,
+    size_sqft: Any,
+    bedrooms: Any,
+    bathrooms: Any,
+    owner_name: str,
+    owner_phone: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate non-photo owner listing fields and normalize values."""
+    core_fields, core_err = _validate_core_property_fields(
+        listing=listing,
+        prop_type=prop_type,
+        area=area,
+        price_pkr=price_pkr,
+        size_sqft=size_sqft,
+        bedrooms=bedrooms,
+        bathrooms=bathrooms,
+    )
+    if core_err or core_fields is None:
+        return None, core_err or "Invalid listing details."
 
     clean_owner = " ".join(str(owner_name or "").strip().split())
     if len(clean_owner) < 2 or not any(ch.isalpha() for ch in clean_owner):
@@ -317,13 +358,7 @@ def validate_listing_payload(
         return None, "A valid owner phone number (7-15 digits) is required."
 
     return {
-        "listing": clean_listing,
-        "type": clean_type,
-        "area": clean_area,
-        "price_pkr": price_val,
-        "size_sqft": size_val,
-        "bedrooms": bed_val,
-        "bathrooms": bath_val,
+        **core_fields,
         "owner_name": clean_owner,
         "owner_phone": clean_phone,
     }, None
@@ -979,3 +1014,131 @@ def update_property_by_agent(
             "photo_count": len(final_names),
             "message": f"Updated Property #{clean_pid}.",
         }
+
+
+def add_property_by_agent(
+    agent_name: str,
+    listing: str,
+    prop_type: str,
+    area: str,
+    price_pkr: Any,
+    size_sqft: Any,
+    bedrooms: Any,
+    bathrooms: Any,
+    photos: Optional[Iterable[Any]] = None,
+    submit_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Validate and directly publish a new property added by an active agent for one of their
+    assigned areas (no approval queue, no owner PII). Validates permissions, specs, and photos
+    BEFORE calling durable.run_once so failed attempts are never cached by double-click guards.
+    """
+    clean_agent = str(agent_name or "").strip()
+    if not clean_agent:
+        return {"status": "error", "message": "Agent identity is required."}
+
+    with _locked_decision_section():
+        agents = agent.load_agents()
+        agent_row = next(
+            (a for a in agents if str(a.get("agent_name", "")).strip().lower() == clean_agent.lower()),
+            None,
+        )
+        if agent_row is None or not agent.is_agent_active(agent_row):
+            return {"status": "error", "message": "Only active agents can add properties."}
+
+        clean_fields, field_err = _validate_core_property_fields(
+            listing=listing,
+            prop_type=prop_type,
+            area=area,
+            price_pkr=price_pkr,
+            size_sqft=size_sqft,
+            bedrooms=bedrooms,
+            bathrooms=bathrooms,
+        )
+        if field_err or clean_fields is None:
+            return {"status": "error", "message": field_err or "Invalid property details."}
+
+        if not area_covers(agent_row.get("areas", ""), clean_fields["area"]):
+            return {
+                "status": "error",
+                "message": "You do not have permission to add properties outside your assigned areas.",
+            }
+
+        photo_items = list(photos or [])
+        prepared_photos: List[Dict[str, Any]] = []
+        if photo_items:
+            prepared_photos, photo_err = _prepare_clean_image_variants(
+                photo_items,
+                start_index=1,
+                min_photos=0,
+                max_photos=MAX_PHOTOS,
+            )
+            if photo_err or prepared_photos is None:
+                return {"status": "error", "message": photo_err or "Invalid photos."}
+
+        if submit_token and str(submit_token).strip():
+            once_key = f"agent_prop_add:{str(submit_token).strip()}"
+        else:
+            fp_src = "|".join([
+                clean_agent.lower(),
+                clean_fields["listing"],
+                clean_fields["type"],
+                clean_fields["area"].lower(),
+                str(clean_fields["price_pkr"]),
+                str(clean_fields["size_sqft"]),
+                str(clean_fields["bedrooms"]),
+                str(clean_fields["bathrooms"]),
+                ",".join(p["sha256"] for p in prepared_photos),
+            ])
+            once_key = f"agent_prop_add:{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()}"
+
+        def _do_add() -> Dict[str, Any]:
+            props = agent.load_properties()
+            new_pid = _next_property_id(props)
+
+            if prepared_photos:
+                target_dir = UPLOADS_DIR / new_pid
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for p_item in prepared_photos:
+                    (target_dir / p_item["full_name"]).write_bytes(p_item["full_bytes"])
+                    (target_dir / p_item["thumb_name"]).write_bytes(p_item["thumb_bytes"])
+
+            props.append({
+                "property_id": new_pid,
+                "area": clean_fields["area"],
+                "type": clean_fields["type"],
+                "listing": clean_fields["listing"],
+                "bedrooms": clean_fields["bedrooms"],
+                "price_pkr": clean_fields["price_pkr"],
+                "status": "available",
+                "listing_url": "",
+                "size_sqft": clean_fields["size_sqft"],
+                "bathrooms": clean_fields["bathrooms"],
+                "listing_id": "",
+            })
+            agent.save_properties(props)
+
+            _append_property_edit_log(
+                agent_name=str(agent_row.get("agent_name", clean_agent)),
+                property_id=new_pid,
+                area=clean_fields["area"],
+                changes={
+                    "action": "added",
+                    "listing": clean_fields["listing"],
+                    "type": clean_fields["type"],
+                    "price_pkr": str(clean_fields["price_pkr"]),
+                    "size_sqft": str(clean_fields["size_sqft"]),
+                    "bedrooms": str(clean_fields["bedrooms"]),
+                    "bathrooms": str(clean_fields["bathrooms"]),
+                    "photos_added": str(len(prepared_photos)),
+                },
+            )
+
+            return {
+                "status": "success",
+                "property_id": new_pid,
+                "photo_count": len(prepared_photos),
+                "message": f"Added Property #{new_pid} ({clean_fields['area']}).",
+            }
+
+        return durable.run_once(once_key, _do_add, ttl_seconds=600)

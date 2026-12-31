@@ -63,6 +63,7 @@ from followups import (
     reject_followup,
 )
 from listings import (
+    add_property_by_agent,
     approve_listing,
     find_orphaned_pending_listings,
     get_listing_gallery_photos,
@@ -934,6 +935,105 @@ def _clear_edit_prop_dialog() -> None:
             st.session_state[k] = int(st.session_state.get(k, 0)) + 1
 
 
+def _clear_add_prop_dialog() -> None:
+    """Close Add Property dialog and clear add-form state + submit token so dismissed/completed drafts never leak."""
+    st.session_state.pop("active_add_prop_dialog", None)
+    for k in (
+        "add_prop_submit_token",
+        "add_prop_listing",
+        "add_prop_type",
+        "add_prop_area",
+        "add_prop_price",
+        "add_prop_size",
+        "add_prop_beds",
+        "add_prop_baths",
+    ):
+        st.session_state.pop(k, None)
+    st.session_state["add_upload_ver"] = int(st.session_state.get("add_upload_ver", 0)) + 1
+
+
+@st.dialog("Add Property", width="large", dismissible=True, on_dismiss=_clear_add_prop_dialog)
+def _render_add_property_dialog(agent_name: str, areas: List[str]) -> None:
+    """Render large modal form for an active agent to publish a new property directly in their areas."""
+    if not areas:
+        _clear_add_prop_dialog()
+        st.error("No assigned areas found for your account.")
+        return
+
+    st.markdown(
+        '<div class="booking-card">'
+        '<div class="booking-top">'
+        f'<span class="booking-name">Publish New Property</span>'
+        f'<span class="booking-prop">Agent: {esc(agent_name)}</span></div>'
+        '<div class="booking-meta">Published immediately as Available with a unique Property ID. '
+        'Only your assigned areas are selectable.</div>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+
+    c1, c2 = st.columns(2)
+    with c1:
+        listing_val = st.selectbox(
+            "Listing *",
+            ["rent", "sale"],
+            format_func=lambda x: x.title(),
+            key="add_prop_listing",
+        )
+        area_val = st.selectbox("Area *", areas, key="add_prop_area")
+        st.text_input("Price (PKR) *", key="add_prop_price")
+        st.text_input("Bedrooms (0+ for plots)", key="add_prop_beds")
+    with c2:
+        type_val = st.selectbox(
+            "Property Type *",
+            ["flat", "house", "portion", "plot"],
+            format_func=lambda x: x.title(),
+            key="add_prop_type",
+        )
+        st.text_input("Size (sq ft) *", key="add_prop_size")
+        bath_hint = "0+ allowed for plots" if str(type_val).lower() == "plot" else "1+ required"
+        st.text_input(f"Bathrooms ({bath_hint}) *", key="add_prop_baths")
+
+    add_up_ver = int(st.session_state.get("add_upload_ver", 0))
+    uploaded_photos = st.file_uploader(
+        "Photos (optional, JPG/PNG only, max 5 MB each, up to 6 total)",
+        type=["jpg", "jpeg", "png"],
+        accept_multiple_files=True,
+        key=f"add_prop_upload_{add_up_ver}",
+    )
+
+    pub_col, close_col, _ = st.columns([1.6, 1.1, 4.3])
+    with pub_col:
+        if st.button("Publish Property", type="primary", key="add_prop_submit_btn", use_container_width=True):
+            if not st.session_state.get("add_prop_submit_token"):
+                st.session_state["add_prop_submit_token"] = secrets.token_hex(8)
+            new_items = [
+                {"name": up_f.name, "data": up_f.getvalue()}
+                for up_f in (uploaded_photos or [])
+            ]
+            res = add_property_by_agent(
+                agent_name=agent_name,
+                listing=listing_val,
+                prop_type=type_val,
+                area=area_val,
+                price_pkr=st.session_state.get("add_prop_price", ""),
+                size_sqft=st.session_state.get("add_prop_size", ""),
+                bedrooms=st.session_state.get("add_prop_beds", ""),
+                bathrooms=st.session_state.get("add_prop_baths", ""),
+                photos=new_items,
+                submit_token=st.session_state.get("add_prop_submit_token"),
+            )
+            if res.get("status") == "success":
+                _clear_add_prop_dialog()
+                st.session_state["agent_prop_edit_notice"] = res.get("message", "Property published.")
+                st.rerun()
+            else:
+                st.error(res.get("message", "Could not publish property."))
+    with close_col:
+        if st.button("Close", key="add_prop_close_btn", use_container_width=True):
+            _clear_add_prop_dialog()
+            st.rerun()
+
+
 @st.dialog("Edit Property", width="large", dismissible=True, on_dismiss=_clear_edit_prop_dialog)
 def _render_edit_property_dialog(agent_name: str, my_props: List[Dict[str, Any]]) -> None:
     """Render large modal editor for an area-scoped property with safe save/error state handling."""
@@ -1274,10 +1374,18 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 
     # ---------- Tab: properties in my areas ----------
     with tab_props:
-        st.markdown(
-            f'<div class="section-note">Only properties in your areas: {esc(", ".join(areas))}.</div>',
-            unsafe_allow_html=True,
-        )
+        hdr_l, hdr_r = st.columns([3.5, 1.3], vertical_alignment="center")
+        with hdr_l:
+            st.markdown(
+                f'<div class="section-note">Only properties in your areas: {esc(", ".join(areas))}.</div>',
+                unsafe_allow_html=True,
+            )
+        with hdr_r:
+            if st.button("Add Property", type="primary", key=f"agent_open_add_{agent_name}", use_container_width=True):
+                _clear_edit_prop_dialog()
+                _clear_add_prop_dialog()
+                st.session_state["add_prop_submit_token"] = secrets.token_hex(8)
+                st.session_state["active_add_prop_dialog"] = True
         view = st.radio("Show", ["All", "Available", "Booked"], horizontal=True, label_visibility="collapsed")
         shown = [
             p for p in my_props
@@ -1341,6 +1449,7 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
                         st.markdown(link_html, unsafe_allow_html=True)
                     with r_cols[9]:
                         if st.button("Edit", key=f"row_edit_{agent_name}_{pid}", use_container_width=True):
+                            _clear_add_prop_dialog()
                             _clear_edit_prop_dialog()
                             st.session_state["active_edit_prop_dialog"] = {
                                 "property_id": pid,
@@ -1392,6 +1501,8 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 
     if st.session_state.get("active_edit_prop_dialog"):
         _render_edit_property_dialog(agent_name, my_props)
+    elif st.session_state.get("active_add_prop_dialog"):
+        _render_add_property_dialog(agent_name, areas)
 
 
 def _render_pending_listing_cards(

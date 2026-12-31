@@ -839,6 +839,150 @@ def main() -> int:
             and ss_after_clear.get("admin_agent") == "Hamza",
         )
 
+        # 26. Agent direct add_property_by_agent publishes available property immediately (with & without photos)
+        pending_count_before_add = len(listings.load_pending_listings(include_owner=True))
+        res_add_nophoto = listings.add_property_by_agent(
+            agent_name="Hamza",
+            listing="sale",
+            prop_type="house",
+            area="DHA Phase 6",
+            price_pkr="58000000",
+            size_sqft="4500",
+            bedrooms="5",
+            bathrooms="5",
+            photos=None,
+            submit_token="tok_direct_nophoto",
+        )
+        res_add_photos = listings.add_property_by_agent(
+            agent_name="Hamza",
+            listing="rent",
+            prop_type="flat",
+            area="Clifton",
+            price_pkr="160000",
+            size_sqft="1400",
+            bedrooms="3",
+            bathrooms="2",
+            photos=[("front.jpg", valid_img), ("lounge.png", _make_png_bytes(1000, 800))],
+            submit_token="tok_direct_photos",
+        )
+        added_pid1 = res_add_nophoto.get("property_id", "")
+        added_pid2 = res_add_photos.get("property_id", "")
+        search_added1 = agent.search_properties(property_id=added_pid1)["properties"]
+        search_added2 = agent.search_properties(property_id=added_pid2)["properties"]
+        added2_gallery = listings.get_listing_gallery_photos(added_pid2)
+        added2_thumb = listings.get_listing_card_thumb(added_pid2)
+        with Image.open(added2_gallery[0]) as add_im0:
+            add_exif_cnt = len(add_im0.getexif())
+            add_full_max = max(add_im0.size)
+        log_after_add = listings.PROPERTY_EDITS_LOG.read_text(encoding="utf-8") if listings.PROPERTY_EDITS_LOG.exists() else ""
+        check(
+            "add_property_by_agent publishes available properties directly with optional photos and logs addition",
+            res_add_nophoto["status"] == "success"
+            and res_add_photos["status"] == "success"
+            and added_pid1 != added_pid2
+            and len(listings.load_pending_listings(include_owner=True)) == pending_count_before_add
+            and len(search_added1) == 1
+            and search_added1[0]["status"] == "available"
+            and search_added1[0].get("listing_id", "") == ""
+            and listings.get_listing_gallery_photos(added_pid1) == []
+            and len(search_added2) == 1
+            and search_added2[0]["price_pkr"] == 160000
+            and len(added2_gallery) == 2
+            and added2_thumb is not None and Path(added2_thumb).is_file()
+            and add_exif_cnt == 0
+            and add_full_max == 1600
+            and f"property_id={added_pid1}" in log_after_add
+            and "action=added" in log_after_add
+            and "agent=Hamza" in log_after_add,
+        )
+
+        # 27. Plot 0/0 allowed; non-plot 0 baths, out-of-area, and inactive agent rejected
+        csv_hash_pre_add_checks = _sha256_file(agent.PROPERTIES_CSV)
+        res_add_plot = listings.add_property_by_agent(
+            "Hamza", "sale", "plot", "DHA Phase 7", 45000000, 4500, 0, 0, submit_token="tok_add_plot"
+        )
+        hash_after_plot = _sha256_file(agent.PROPERTIES_CSV)
+        res_add_flat_zero_bath = listings.add_property_by_agent(
+            "Hamza", "rent", "flat", "Clifton", 150000, 1200, 2, 0, submit_token="tok_add_flat0"
+        )
+        res_add_out_area = listings.add_property_by_agent(
+            "Saad", "rent", "flat", "Clifton", 150000, 1200, 2, 2, submit_token="tok_add_out"
+        )
+        res_add_inactive = listings.add_property_by_agent(
+            "Ayesha", "rent", "portion", "North Nazimabad", 70000, 1400, 3, 2, submit_token="tok_add_inact"
+        )
+        check(
+            "add_property_by_agent allows plot 0/0 and rejects non-plot 0 baths, out-of-area, and inactive agents",
+            csv_hash_pre_add_checks != hash_after_plot
+            and res_add_plot["status"] == "success"
+            and agent.search_properties(property_id=res_add_plot["property_id"])["properties"][0]["bathrooms"] == 0
+            and res_add_flat_zero_bath["status"] == "error"
+            and res_add_out_area["status"] == "error"
+            and res_add_inactive["status"] == "error"
+            and _sha256_file(agent.PROPERTIES_CSV) == hash_after_plot,
+        )
+
+        # 28. Failed submission is NOT remembered by double-click guard; valid resubmit with same token succeeds once
+        count_pre_retry = len(agent.load_properties())
+        res_retry_fail = listings.add_property_by_agent(
+            "Hamza", "rent", "flat", "Clifton", 0, 1200, 2, 2,
+            photos=[("bad.jpg", b"corrupt-not-image")],
+            submit_token="tok_add_retry",
+        )
+        res_retry_ok1 = listings.add_property_by_agent(
+            "Hamza", "rent", "flat", "Clifton", 165000, 1200, 2, 2,
+            photos=[("ok.jpg", valid_img)],
+            submit_token="tok_add_retry",
+        )
+        res_retry_ok2 = listings.add_property_by_agent(
+            "Hamza", "rent", "flat", "Clifton", 165000, 1200, 2, 2,
+            photos=[("ok.jpg", valid_img)],
+            submit_token="tok_add_retry",
+        )
+        check(
+            "Failed add submission is not cached by durable.run_once; corrected retry with same token creates exactly 1 property",
+            res_retry_fail["status"] == "error"
+            and res_retry_ok1["status"] == "success"
+            and res_retry_ok2["status"] == "success"
+            and res_retry_ok2["property_id"] == res_retry_ok1["property_id"]
+            and len(agent.load_properties()) == count_pre_retry + 1,
+        )
+
+        # 29. admin.py wires Add Property button & st.dialog and _clear_add_prop_dialog cleans state
+        add_clear_ns: Dict[str, Any] = {
+            "st": type("_FakeStAdd", (), {
+                "session_state": {
+                    "active_add_prop_dialog": True,
+                    "add_prop_submit_token": "abc123",
+                    "add_prop_price": "50000000",
+                    "add_prop_area": "Clifton",
+                    "add_upload_ver": 0,
+                    "admin_agent": "Hamza",
+                }
+            })()
+        }
+        for node in admin_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_clear_add_prop_dialog":
+                seg = ast.get_source_segment(admin_latest, node)
+                assert seg
+                exec(seg, add_clear_ns)
+                break
+        add_clear_ns["_clear_add_prop_dialog"]()
+        ss_add_after = add_clear_ns["st"].session_state
+        check(
+            "admin.py wires Add Property st.dialog, on_dismiss=_clear_add_prop_dialog, and add_property_by_agent",
+            '"Add Property"' in admin_latest
+            and '@st.dialog("Add Property"' in admin_latest
+            and "on_dismiss=_clear_add_prop_dialog" in admin_latest
+            and "add_property_by_agent(" in admin_latest
+            and "add_prop_submit_token" in admin_latest
+            and "active_add_prop_dialog" not in ss_add_after
+            and "add_prop_submit_token" not in ss_add_after
+            and "add_prop_price" not in ss_add_after
+            and ss_add_after.get("add_upload_ver") == 1
+            and ss_add_after.get("admin_agent") == "Hamza",
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents
