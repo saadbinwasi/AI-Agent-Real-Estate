@@ -1013,13 +1013,18 @@ def get_viewings_df() -> pd.DataFrame:
 
 
 def get_free_slots_data(date_str: Optional[str] = None) -> List[Dict[str, str]]:
-    """Returns formatted free slots (sorted by agent, then by real clock time) for display."""
+    """Returns formatted free slots for active agents (sorted by agent, then clock time)."""
     try:
+        active_lower = {n.lower() for n in agent.active_agent_names()}
         slots = load_slots()
         target_date = date_str or datetime.now().strftime("%Y-%m-%d")
         matched = []
         for s in slots:
-            if s.get("date") == target_date and str(s.get("status", "")).strip().lower() == "free":
+            if (
+                s.get("date") == target_date
+                and str(s.get("status", "")).strip().lower() == "free"
+                and str(s.get("agent_name", "")).strip().lower() in active_lower
+            ):
                 matched.append({
                     "agent": s.get("agent_name", ""),
                     "date": format_date_readable(s.get("date", "")),

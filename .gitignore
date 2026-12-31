@@ -14,3 +14,4 @@ followup_log.csv
 state/
 *.bak
 faq.csv
+agent_auth.json
