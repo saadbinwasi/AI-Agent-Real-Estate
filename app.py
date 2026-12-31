@@ -1419,12 +1419,23 @@ def _rebuild_messages_and_contents(saved_chat: Dict[str, Any]) -> Tuple[List[Dic
                 else ("list my property" in text.lower())
             )
         )
+        rebuilt_booking_success = None
+        for rt in rebuilt_tools:
+            if rt["name"] == "book_viewing" and (rt.get("result") or {}).get("status") == "success":
+                rebuilt_booking_success = rt.get("summary") or "Booking confirmed"
+                break
+        is_staged_msg = bool(
+            role == "assistant"
+            and text.startswith("Please review the details below and click Confirm to ")
+        )
         ui_msgs.append({
             "role": role,
             "content": text,
             "error": bool(m.get("error")),
             "tools": rebuilt_tools,
             "show_list_property_btn": show_list_btn,
+            "booking_success": rebuilt_booking_success,
+            "is_staged": is_staged_msg,
         })
         if text and not bool(m.get("error")):
             g_role = "user" if role == "user" else "model"
@@ -2725,6 +2736,76 @@ def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
             st.warning(st.session_state[warn_key])
 
 
+def _is_explicit_reshow_request(user_text: str) -> bool:
+    """Return True if the user explicitly asked to view a property or its photos again."""
+    u = " ".join(str(user_text or "").lower().split())
+    if not u:
+        return False
+    if any(tok in u for tok in ("book", "viewing", "reschedul", "cancel", "appointment", "free slot")):
+        return False
+    if any(tok in u for tok in ("photo", "photos", "pic", "pics", "picture", "pictures", "image", "images", "gallery", "tasveer", "tasweer")):
+        return True
+    has_show_verb = any(tok in u for tok in ("show", "dikha", "dikhao", "dikhaye", "again", "wapas", "dobara", "card"))
+    has_prop_ref = bool(re.search(r"\b(property|flat|house|portion|plot|#?\d{2,4}|it|that|ye|yeh|woh)\b", u))
+    return has_show_verb and has_prop_ref
+
+
+def _message_should_show_cards(messages: List[Dict[str, Any]], idx: int) -> bool:
+    """
+    Decide whether assistant message `idx` should render buyer property cards.
+    Shows cards only where search results are first listed (or when explicitly re-requested),
+    never repeating property cards on booking/slot/confirm/success follow-up turns.
+    """
+    if not messages or idx < 0 or idx >= len(messages):
+        return False
+    suppressed_tools = {"book_viewing", "cancel_viewing", "reschedule_viewing", "find_free_slots"}
+    shown_pids: set[str] = set()
+
+    for i in range(idx + 1):
+        m = messages[i]
+        should_show = False
+        if (
+            m.get("role") == "assistant"
+            and not m.get("error")
+            and not m.get("is_staged")
+            and not m.get("booking_success")
+        ):
+            tools = m.get("tools") or []
+            has_suppressed = any(str(t.get("name", "")) in suppressed_tools for t in tools)
+            if not has_suppressed:
+                cards = _collect_buyer_cards(m)
+                if cards:
+                    search_tools = [
+                        t for t in tools
+                        if str(t.get("name", "")) == "search_properties"
+                        and isinstance(t.get("result"), dict)
+                        and t["result"].get("status") == "success"
+                    ]
+                    is_general = any(
+                        not str((t.get("args") or {}).get("property_id") or "").strip()
+                        for t in search_tools
+                    )
+                    has_unseen = any(
+                        str(p.get("property_id", "")).strip() not in shown_pids
+                        for p in cards
+                    )
+                    prev_user = ""
+                    for j in range(i - 1, -1, -1):
+                        if messages[j].get("role") == "user":
+                            prev_user = str(messages[j].get("content", ""))
+                            break
+                    explicit_reshow = _is_explicit_reshow_request(prev_user)
+                    should_show = is_general or has_unseen or explicit_reshow
+                    if should_show:
+                        for p in cards:
+                            pid = str(p.get("property_id", "")).strip()
+                            if pid:
+                                shown_pids.add(pid)
+        if i == idx:
+            return should_show
+    return False
+
+
 def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
     cards = _collect_buyer_cards(msg)
     if not cards:
@@ -3107,7 +3188,8 @@ for idx, msg in enumerate(st.session_state.messages):
         render_action_card(msg)
 
     if role == "assistant" and not msg.get("error"):
-        _render_buyer_cards_for_message(msg, idx)
+        if _message_should_show_cards(st.session_state.messages, idx):
+            _render_buyer_cards_for_message(msg, idx)
         if msg.get("show_list_property_btn"):
             if st.button("List My Property", key=f"list_prop_btn_{idx}", type="primary"):
                 st.session_state["show_list_property_form"] = True

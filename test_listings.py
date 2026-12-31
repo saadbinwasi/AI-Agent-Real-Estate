@@ -10,6 +10,7 @@ import ast
 import hashlib
 import io
 import os
+import re
 import shutil
 import tempfile
 import threading
@@ -420,6 +421,70 @@ def main() -> int:
             and z_fn("https://evilzameen.com/sample/109") is False
             and z_fn("https://example.com") is False
             and z_fn("") is False,
+        )
+
+        # 17. Fix 1: _message_should_show_cards shows cards only on search/explicit re-show, never booking follow-ups
+        vis_ns: Dict[str, Any] = {"Any": Any, "Dict": Dict, "List": List, "re": re}
+        vis_wanted = {"_collect_buyer_cards", "_is_explicit_reshow_request", "_message_should_show_cards"}
+        for node in app_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in vis_wanted:
+                seg = ast.get_source_segment(app_src, node)
+                assert seg
+                exec(seg, vis_ns)
+        should_show_fn = vis_ns["_message_should_show_cards"]
+        p109 = {"property_id": "109", "area": "Clifton", "type": "flat", "listing": "rent", "status": "available"}
+        p130 = {"property_id": "130", "area": "Clifton", "type": "flat", "listing": "rent", "status": "available"}
+        p101 = {"property_id": "101", "area": "Gulshan-e-Iqbal", "type": "flat", "listing": "rent", "status": "available"}
+        convo = [
+            {"role": "user", "content": "Clifton mein rent ke flats dikhao"},
+            {
+                "role": "assistant",
+                "content": "Clifton mein yeh flats hain.",
+                "tools": [{"name": "search_properties", "args": {"area": "Clifton", "listing": "rent"}, "result": {"status": "success", "properties": [p109, p130]}}],
+            },
+            {"role": "user", "content": "I would like to book a viewing for Property 109 in Clifton."},
+            {
+                "role": "assistant",
+                "content": "Apna naam aur waqt batayein.",
+                "tools": [{"name": "search_properties", "args": {"property_id": "109"}, "result": {"status": "success", "properties": [p109]}}],
+            },
+            {"role": "user", "content": "Ali kal 4 baje"},
+            {
+                "role": "assistant",
+                "content": "Please review the details below and click Confirm to book this viewing.",
+                "is_staged": True,
+                "tools": [{"name": "search_properties", "args": {"property_id": "109"}, "result": {"status": "success", "properties": [p109]}}],
+            },
+            {
+                "role": "assistant",
+                "content": "Aapki viewing confirm ho gayi hai.",
+                "booking_success": "Confirmed",
+                "tools": [
+                    {"name": "search_properties", "args": {"property_id": "109"}, "result": {"status": "success", "properties": [p109]}},
+                    {"name": "book_viewing", "args": {"property_id": "109"}, "result": {"status": "success"}},
+                ],
+            },
+            {"role": "user", "content": "Show photos of Property 109 again"},
+            {
+                "role": "assistant",
+                "content": "Yeh rahi Property 109.",
+                "tools": [{"name": "search_properties", "args": {"property_id": "109"}, "result": {"status": "success", "properties": [p109]}}],
+            },
+            {"role": "user", "content": "Gulshan mein rent ke flats dikhao"},
+            {
+                "role": "assistant",
+                "content": "Gulshan mein yeh property hai.",
+                "tools": [{"name": "search_properties", "args": {"area": "Gulshan-e-Iqbal", "listing": "rent"}, "result": {"status": "success", "properties": [p101]}}],
+            },
+        ]
+        check(
+            "_message_should_show_cards hides follow-up/staged/booking cards and supports new search & re-show",
+            should_show_fn(convo, 1) is True
+            and should_show_fn(convo, 3) is False
+            and should_show_fn(convo, 5) is False
+            and should_show_fn(convo, 6) is False
+            and should_show_fn(convo, 8) is True
+            and should_show_fn(convo, 10) is True,
         )
 
     finally:
