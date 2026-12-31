@@ -2505,6 +2505,20 @@ def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
             st.rerun()
 
 
+def _recent_user_uses_roman_urdu(messages: List[Dict[str, Any]]) -> bool:
+    """Detect if recent customer prompts are in Roman Urdu rather than English."""
+    recent_user = " ".join(
+        str(m.get("content", "")).lower()
+        for m in reversed(messages or [])
+        if m.get("role") == "user"
+    )[:500]
+    urdu_markers = (
+        "mein ", " hai", " hain", "apna", "apni", "apne", "bechn", "lagwan",
+        "lagan", "kiray", "chahiye", "humara", "mera ", "meri ", "karna", "karni", "abhi ",
+    )
+    return any(tok in recent_user for tok in urdu_markers)
+
+
 def render_list_property_form() -> None:
     """Render the owner property submission form (matching Prime Time theme, preserves errors)."""
     if st.session_state.get("listing_submit_success"):
@@ -2611,7 +2625,14 @@ def render_list_property_form() -> None:
             )
             st.session_state["listing_submitting"] = False
             if res.get("status") != "success":
-                st.session_state["listing_form_error"] = res.get("message", "Could not submit listing.")
+                if res.get("code") == "no_active_agent":
+                    st.session_state["listing_form_error"] = (
+                        "Abhi is area mein humara koi agent nahi hai."
+                        if _recent_user_uses_roman_urdu(st.session_state.messages)
+                        else "We don't have an active agent covering this area right now."
+                    )
+                else:
+                    st.session_state["listing_form_error"] = res.get("message", "Could not submit listing.")
                 st.rerun()
             else:
                 for k in (

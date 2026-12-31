@@ -372,6 +372,19 @@ def main() -> int:
             and next(r["status"] for r in listings.load_pending_listings() if r["listing_id"] == nn_lid) == "pending",
         )
 
+        # 15. Hybrid Review Part 2 UI checks (app.py bilingual no-agent & admin.py 5-tab + agent area tab + notices)
+        check(
+            "Hybrid Review UI wired in app.py and admin.py (bilingual guard, 5 SA tabs, agent area tab, orphan notices)",
+            "Abhi is area mein humara koi agent nahi hai." in app_src
+            and "no_active_agent" in app_src
+            and "load_pending_listings_for_areas(me[\"areas\"]" in admin_src
+            and "allowed_areas=me[\"areas\"]" in admin_src
+            and "No active agent" in admin_src
+            and "pending listings hain." in admin_src
+            and "Aap Pending Listings tab se approve ya reject kar sakte hain." in admin_src
+            and admin_src.count("Pending Listings (") >= 2,
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents

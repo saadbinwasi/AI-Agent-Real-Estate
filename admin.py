@@ -45,6 +45,7 @@ from agent import (
     BASE_DIR,
     activate_agent,
     add_agent,
+    agents_for_area,
     deactivate_agent_safely,
     ensure_slots,
     is_agent_active,
@@ -63,8 +64,10 @@ from followups import (
 )
 from listings import (
     approve_listing,
+    find_orphaned_pending_listings,
     get_listing_gallery_photos,
     load_pending_listings,
+    load_pending_listings_for_areas,
     reject_listing,
 )
 import guards
@@ -1027,11 +1030,27 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
         unsafe_allow_html=True,
     )
 
+    agent_pending = load_pending_listings_for_areas(me["areas"], status="pending", include_owner=True)
+
     notif_label = f"Notifications ({len(unread)})" if unread else "Notifications"
     chat_label = f"Conversations ({new_chats} new)" if new_chats else "Conversations"
     fu_label = f"Follow-ups ({pending_followups})"
-    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_notif = st.tabs(
-        ["Upcoming bookings", chat_label, fu_label, "Slots", "Weekly schedule", f"My properties ({len(my_props)})", notif_label]
+    pending_label = f"Pending Listings ({len(agent_pending)})"
+
+    if st.session_state.get("agent_listing_notice"):
+        st.success(st.session_state.pop("agent_listing_notice"))
+
+    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_pending_agent, tab_notif = st.tabs(
+        [
+            "Upcoming bookings",
+            chat_label,
+            fu_label,
+            "Slots",
+            "Weekly schedule",
+            f"My properties ({len(my_props)})",
+            pending_label,
+            notif_label,
+        ]
     )
 
     # ---------- Tab: customer conversations ----------
@@ -1208,6 +1227,111 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
                 unsafe_allow_html=True,
             )
 
+    with tab_pending_agent:
+        _render_pending_listing_cards(
+            agent_pending,
+            allowed_areas=me["areas"],
+            key_prefix=f"ag_{agent_name}",
+            notice_session_key="agent_listing_notice",
+            show_no_active_agent_warnings=False,
+        )
+
+
+def _render_pending_listing_cards(
+    pending_items: List[Dict[str, Any]],
+    *,
+    allowed_areas: Optional[str],
+    key_prefix: str,
+    notice_session_key: str,
+    show_no_active_agent_warnings: bool = False,
+) -> None:
+    """Shared Prime Time pending listing review cards for Super Admin and area-scoped agents."""
+    if not pending_items:
+        empty_box("No pending property listings awaiting review.")
+        return
+
+    for item in pending_items:
+        lid = str(item.get("listing_id", "")).strip()
+        area_txt = str(item.get("area", "")).strip()
+        ptype_txt = str(item.get("type", "")).strip().title()
+        list_txt = str(item.get("listing", "")).strip().upper()
+        try:
+            price_fmt = f"PKR {int(str(item.get('price_pkr', '0')).strip()):,}"
+        except ValueError:
+            price_fmt = f"PKR {item.get('price_pkr', '')}"
+        if str(item.get("listing", "")).strip().lower() == "rent":
+            price_fmt += " / month"
+        size_txt = str(item.get("size_sqft", "")).strip()
+        beds_txt = str(item.get("bedrooms", "")).strip()
+        baths_txt = str(item.get("bathrooms", "")).strip()
+        owner_name_txt = str(item.get("owner_name", "")).strip() or "Unknown"
+        owner_phone_txt = str(item.get("owner_phone", "")).strip() or "Unknown"
+        created_txt = str(item.get("created_at", "")).strip()
+        no_agent_covering = show_no_active_agent_warnings and not agents_for_area(area_txt)
+        badge_html = (
+            '<span style="background:#FEE2E2;color:#991B1B;border:1px solid #FCA5A5;'
+            'font-size:0.74rem;font-weight:700;padding:2px 8px;border-radius:999px;">No active agent</span>'
+            if no_agent_covering
+            else ""
+        )
+
+        with st.container(border=True):
+            st.markdown(
+                f'<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;align-items:center;">'
+                f'<div style="display:flex;flex-wrap:wrap;align-items:center;gap:8px;">'
+                f'<span style="font-family:Cormorant Garamond,Georgia,serif;font-size:1.3rem;font-weight:700;color:#0F2A4A;">'
+                f'{esc(lid)} &middot; {esc(area_txt)} ({esc(ptype_txt)} &middot; {esc(list_txt)})</span>'
+                f'{badge_html}</div>'
+                f'<div style="font-weight:700;color:#0F2A4A;">{esc(price_fmt)}</div>'
+                f'</div>'
+                f'<div style="color:#1B2430;font-size:0.9rem;margin-bottom:6px;">'
+                f'Size: <b>{esc(size_txt)} sq ft</b> &middot; '
+                f'Bedrooms: <b>{esc(beds_txt)}</b> &middot; '
+                f'Bathrooms: <b>{esc(baths_txt)}</b> &middot; '
+                f'Submitted: {esc(created_txt)}'
+                f'</div>'
+                f'<div style="padding:8px 12px;background:#F7F4EE;border:1px solid #E3E7ED;border-radius:8px;'
+                f'font-size:0.88rem;margin-bottom:10px;">'
+                f'<b>Owner Contact:</b> {esc(owner_name_txt)} &middot; {esc(owner_phone_txt)}'
+                f'</div>',
+                unsafe_allow_html=True,
+            )
+
+            if no_agent_covering:
+                st.warning(
+                    f"No active agent currently covers {area_txt}. "
+                    "If approved now, viewings cannot be booked until an active agent covers this area."
+                )
+
+            gallery_imgs = [p for p in get_listing_gallery_photos(lid) if Path(p).is_file()]
+            if gallery_imgs:
+                for row_start in range(0, len(gallery_imgs), 3):
+                    chunk = gallery_imgs[row_start: row_start + 3]
+                    p_cols = st.columns(len(chunk))
+                    for p_col, p_path in zip(p_cols, chunk):
+                        with p_col:
+                            st.image(p_path, use_container_width=True)
+            else:
+                st.caption("No uploaded photos found on disk.")
+
+            a_col, r_col, _ = st.columns([1.3, 1.3, 4])
+            with a_col:
+                if st.button("Approve", key=f"{key_prefix}_approve_listing_{lid}", type="primary", use_container_width=True):
+                    res = approve_listing(lid, allowed_areas=allowed_areas)
+                    if res.get("status") == "success":
+                        st.session_state[notice_session_key] = res.get("message", f"Approved {lid}.")
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not approve listing."))
+            with r_col:
+                if st.button("Reject", key=f"{key_prefix}_reject_listing_{lid}", type="secondary", use_container_width=True):
+                    res = reject_listing(lid, allowed_areas=allowed_areas)
+                    if res.get("status") == "success":
+                        st.session_state[notice_session_key] = res.get("message", f"Rejected {lid}.")
+                        st.rerun()
+                    else:
+                        st.error(res.get("message", "Could not reject listing."))
+
 
 # ==============================================================================
 # Super Admin Panel (Owner only)
@@ -1295,6 +1419,16 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
             for r in reassigned
         ]
         st.warning("Reassigned upcoming bookings (please inform customers):\n" + "\n".join(lines))
+    if st.session_state.get("super_admin_pending_orphan_notice"):
+        orphan_info = st.session_state.pop("super_admin_pending_orphan_notice")
+        ag = orphan_info.get("agent", "")
+        orphan_items = orphan_info.get("items") or []
+        orphan_lines = [f"- {it['listing_id']} ({it['area']})" for it in orphan_items]
+        st.warning(
+            f"{ag} ki {len(orphan_items)} pending listings hain. "
+            "Aap Pending Listings tab se approve ya reject kar sakte hain.\n"
+            + "\n".join(orphan_lines)
+        )
     if st.session_state.get("super_admin_secret_snippet"):
         snippet = st.session_state.pop("super_admin_secret_snippet")
         st.info("Add this to `.env` / Streamlit Secrets so the new agent's password persists across redeploys:")
@@ -1400,6 +1534,15 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
                         st.session_state["super_admin_notice"] = f"Agent '{sel_status}' deactivated."
                         if res.get("reassigned"):
                             st.session_state["super_admin_reassigned"] = res["reassigned"]
+                        orphans = find_orphaned_pending_listings(sel_row.get("areas", ""))
+                        if orphans:
+                            st.session_state["super_admin_pending_orphan_notice"] = {
+                                "agent": sel_status,
+                                "items": [
+                                    {"listing_id": str(o.get("listing_id", "")), "area": str(o.get("area", ""))}
+                                    for o in orphans
+                                ],
+                            }
                         st.rerun()
                     else:
                         st.error(res.get("message", "Could not deactivate agent."))
@@ -1413,75 +1556,13 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
                         st.error(res.get("message", "Could not reactivate agent."))
 
     with tab_pending:
-        if not pending_listings:
-            empty_box("No pending property listings awaiting review.")
-        else:
-            for item in pending_listings:
-                lid = str(item.get("listing_id", "")).strip()
-                area_txt = str(item.get("area", "")).strip()
-                ptype_txt = str(item.get("type", "")).strip().title()
-                list_txt = str(item.get("listing", "")).strip().upper()
-                try:
-                    price_fmt = f"PKR {int(str(item.get('price_pkr', '0')).strip()):,}"
-                except ValueError:
-                    price_fmt = f"PKR {item.get('price_pkr', '')}"
-                if str(item.get("listing", "")).strip().lower() == "rent":
-                    price_fmt += " / month"
-                size_txt = str(item.get("size_sqft", "")).strip()
-                beds_txt = str(item.get("bedrooms", "")).strip()
-                baths_txt = str(item.get("bathrooms", "")).strip()
-                owner_name_txt = str(item.get("owner_name", "")).strip() or "Unknown"
-                owner_phone_txt = str(item.get("owner_phone", "")).strip() or "Unknown"
-                created_txt = str(item.get("created_at", "")).strip()
-
-                with st.container(border=True):
-                    st.markdown(
-                        f'<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">'
-                        f'<div style="font-family:Cormorant Garamond,Georgia,serif;font-size:1.3rem;font-weight:700;color:#0F2A4A;">'
-                        f'{esc(lid)} &middot; {esc(area_txt)} ({esc(ptype_txt)} &middot; {esc(list_txt)})</div>'
-                        f'<div style="font-weight:700;color:#0F2A4A;">{esc(price_fmt)}</div>'
-                        f'</div>'
-                        f'<div style="color:#1B2430;font-size:0.9rem;margin-bottom:6px;">'
-                        f'Size: <b>{esc(size_txt)} sq ft</b> &middot; '
-                        f'Bedrooms: <b>{esc(beds_txt)}</b> &middot; '
-                        f'Bathrooms: <b>{esc(baths_txt)}</b> &middot; '
-                        f'Submitted: {esc(created_txt)}'
-                        f'</div>'
-                        f'<div style="padding:8px 12px;background:#F7F4EE;border:1px solid #E3E7ED;border-radius:8px;'
-                        f'font-size:0.88rem;margin-bottom:10px;">'
-                        f'<b>Owner Contact (Super Admin Only):</b> {esc(owner_name_txt)} &middot; {esc(owner_phone_txt)}'
-                        f'</div>',
-                        unsafe_allow_html=True,
-                    )
-
-                    gallery_imgs = [p for p in get_listing_gallery_photos(lid) if Path(p).is_file()]
-                    if gallery_imgs:
-                        for row_start in range(0, len(gallery_imgs), 3):
-                            chunk = gallery_imgs[row_start: row_start + 3]
-                            p_cols = st.columns(len(chunk))
-                            for p_col, p_path in zip(p_cols, chunk):
-                                with p_col:
-                                    st.image(p_path, use_container_width=True)
-                    else:
-                        st.caption("No uploaded photos found on disk.")
-
-                    a_col, r_col, _ = st.columns([1.3, 1.3, 4])
-                    with a_col:
-                        if st.button("Approve", key=f"sa_approve_listing_{lid}", type="primary", use_container_width=True):
-                            res = approve_listing(lid)
-                            if res.get("status") == "success":
-                                st.session_state["super_admin_notice"] = res.get("message", f"Approved {lid}.")
-                                st.rerun()
-                            else:
-                                st.error(res.get("message", "Could not approve listing."))
-                    with r_col:
-                        if st.button("Reject", key=f"sa_reject_listing_{lid}", type="secondary", use_container_width=True):
-                            res = reject_listing(lid)
-                            if res.get("status") == "success":
-                                st.session_state["super_admin_notice"] = res.get("message", f"Rejected {lid}.")
-                                st.rerun()
-                            else:
-                                st.error(res.get("message", "Could not reject listing."))
+        _render_pending_listing_cards(
+            pending_listings,
+            allowed_areas=None,
+            key_prefix="sa",
+            notice_session_key="super_admin_notice",
+            show_no_active_agent_warnings=True,
+        )
 
 
 # ==============================================================================
