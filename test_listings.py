@@ -794,6 +794,19 @@ def main() -> int:
             and old_full_edge == 1600,
         )
 
+        # 25. admin.py wires tab_props Edit UI cleanly to listings.update_property_by_agent & list_property_photo_entries
+        admin_latest = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
+        check(
+            "admin.py wires tab_props Edit UI to update_property_by_agent and list_property_photo_entries",
+            "update_property_by_agent(" in admin_latest
+            and "list_property_photo_entries(edit_prop)" in admin_latest
+            and "agent_prop_edit_notice" in admin_latest
+            and "Edit Property" in admin_latest
+            and "Read-only: ID #" in admin_latest
+            and "Save Changes" in admin_latest
+            and "edit_rem_" in admin_latest,
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents

@@ -66,9 +66,11 @@ from listings import (
     approve_listing,
     find_orphaned_pending_listings,
     get_listing_gallery_photos,
+    list_property_photo_entries,
     load_pending_listings,
     load_pending_listings_for_areas,
     reject_listing,
+    update_property_by_agent,
 )
 import guards
 
@@ -1039,6 +1041,8 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 
     if st.session_state.get("agent_listing_notice"):
         st.success(st.session_state.pop("agent_listing_notice"))
+    if st.session_state.get("agent_prop_edit_notice"):
+        st.success(st.session_state.pop("agent_prop_edit_notice"))
 
     tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_pending_agent, tab_notif = st.tabs(
         [
@@ -1195,6 +1199,144 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
                 "</tr></thead><tbody>" + "".join(rows) + "</tbody></table></div>",
                 unsafe_allow_html=True,
             )
+
+        if my_props:
+            st.markdown("#### Edit Property")
+            sorted_props = sorted(my_props, key=lambda p: (str(p["area"]), str(p["property_id"])))
+            prop_labels = {
+                str(p["property_id"]).strip(): (
+                    f"Property #{str(p['property_id']).strip()} · {p['area']} · "
+                    f"{str(p['type']).title()} ({str(p['listing']).title()}) — "
+                    f"PKR {int(p['price_pkr']):,}" if isinstance(p.get("price_pkr"), int)
+                    else f"Property #{str(p['property_id']).strip()} · {p['area']}"
+                )
+                for p in sorted_props
+            }
+            prop_options = list(prop_labels.keys())
+            sel_col, btn_col = st.columns([4, 1.3])
+            with sel_col:
+                chosen_pid = st.selectbox(
+                    "Select a property in your areas to edit",
+                    options=prop_options,
+                    format_func=lambda k: prop_labels.get(k, k),
+                    key=f"agent_edit_select_{agent_name}",
+                )
+            with btn_col:
+                st.markdown("<div style='height: 1.7rem;'></div>", unsafe_allow_html=True)
+                if st.button("Edit", key=f"agent_open_edit_{agent_name}", use_container_width=True):
+                    st.session_state["agent_editing_pid"] = chosen_pid
+
+            active_edit_pid = str(st.session_state.get("agent_editing_pid", "")).strip()
+            edit_prop = next(
+                (p for p in my_props if str(p.get("property_id", "")).strip() == active_edit_pid),
+                None,
+            )
+            if edit_prop is not None:
+                epid = str(edit_prop["property_id"]).strip()
+                ro_area = str(edit_prop.get("area", ""))
+                ro_type = str(edit_prop.get("type", "")).strip().lower()
+                ro_listing = str(edit_prop.get("listing", "")).strip().lower()
+                ro_status = str(edit_prop.get("status", "")).strip().lower()
+
+                st.markdown(
+                    '<div class="booking-card">'
+                    '<div class="booking-top">'
+                    f'<span class="booking-name">Editing Property #{esc(epid)}</span>'
+                    f'<span class="booking-prop">{esc(ro_listing.title())} &middot; {esc(ro_status.title())}</span></div>'
+                    f'<div class="booking-meta">Read-only: ID #{esc(epid)} &middot; Area: {esc(ro_area)} &middot; '
+                    f'Type: {esc(ro_type.title())} &middot; Listing: {esc(ro_listing.title())}</div>'
+                    '</div>',
+                    unsafe_allow_html=True,
+                )
+
+                price_key = f"edit_price_{epid}"
+                beds_key = f"edit_beds_{epid}"
+                baths_key = f"edit_baths_{epid}"
+                size_key = f"edit_size_{epid}"
+                if price_key not in st.session_state:
+                    st.session_state[price_key] = str(edit_prop.get("price_pkr", "") or "")
+                if beds_key not in st.session_state:
+                    st.session_state[beds_key] = str(edit_prop.get("bedrooms", "") if edit_prop.get("bedrooms", "") is not None else "")
+                if baths_key not in st.session_state:
+                    raw_bath = edit_prop.get("bathrooms", "")
+                    st.session_state[baths_key] = "" if raw_bath in (None, "") else str(raw_bath)
+                if size_key not in st.session_state:
+                    raw_size = edit_prop.get("size_sqft", "")
+                    st.session_state[size_key] = "" if raw_size in (None, "") else str(raw_size)
+
+                f1, f2 = st.columns(2)
+                with f1:
+                    st.text_input("Price (PKR) *", key=price_key)
+                    bath_help = "Optional if currently blank; 0 allowed for plots" if ro_type == "plot" else "Optional if currently blank; 1+ when entered"
+                    st.text_input(f"Bathrooms ({bath_help})", key=baths_key)
+                with f2:
+                    bed_label = "Bedrooms (0+ for plots)" if ro_type == "plot" else "Bedrooms (1+)"
+                    st.text_input(bed_label, key=beds_key)
+                    st.text_input("Size (sq ft, optional if currently blank)", key=size_key)
+
+                photo_entries = list_property_photo_entries(edit_prop)
+                if photo_entries:
+                    st.markdown("**Current Photos** (check any photo to remove)")
+                    p_cols = st.columns(min(3, len(photo_entries)))
+                    for idx_p, p_entry in enumerate(photo_entries):
+                        with p_cols[idx_p % 3]:
+                            st.image(p_entry["thumb_path"], use_container_width=True)
+                            st.checkbox(
+                                f"Remove {p_entry['filename']}",
+                                key=f"edit_rem_{epid}_{p_entry['filename']}",
+                            )
+                else:
+                    st.caption("No saved photos yet for this property.")
+
+                up_ver = st.session_state.get(f"edit_upload_ver_{epid}", 0)
+                uploaded_photos = st.file_uploader(
+                    "Add photos (JPG/PNG only, max 5 MB each, up to 6 total)",
+                    type=["jpg", "jpeg", "png"],
+                    accept_multiple_files=True,
+                    key=f"edit_upload_{epid}_{up_ver}",
+                )
+
+                save_col, cancel_col, _ = st.columns([1.4, 1.1, 4.5])
+                with save_col:
+                    if st.button("Save Changes", type="primary", key=f"edit_save_{epid}", use_container_width=True):
+                        rem_names = [
+                            p_entry["filename"]
+                            for p_entry in photo_entries
+                            if st.session_state.get(f"edit_rem_{epid}_{p_entry['filename']}", False)
+                        ]
+                        new_items = [
+                            {"name": up_f.name, "data": up_f.getvalue()}
+                            for up_f in (uploaded_photos or [])
+                        ]
+                        res = update_property_by_agent(
+                            agent_name=agent_name,
+                            property_id=epid,
+                            price_pkr=st.session_state.get(price_key, ""),
+                            bedrooms=st.session_state.get(beds_key, ""),
+                            bathrooms=st.session_state.get(baths_key, ""),
+                            size_sqft=st.session_state.get(size_key, ""),
+                            new_photos=new_items,
+                            remove_photo_names=rem_names,
+                        )
+                        if res.get("status") == "success":
+                            for p_entry in photo_entries:
+                                st.session_state.pop(f"edit_rem_{epid}_{p_entry['filename']}", None)
+                            for k_rm in (price_key, beds_key, baths_key, size_key):
+                                st.session_state.pop(k_rm, None)
+                            st.session_state[f"edit_upload_ver_{epid}"] = up_ver + 1
+                            st.session_state.pop("agent_editing_pid", None)
+                            st.session_state["agent_prop_edit_notice"] = res.get("message", f"Updated Property #{epid}.")
+                            st.rerun()
+                        else:
+                            st.error(res.get("message", "Could not update property."))
+                with cancel_col:
+                    if st.button("Close", key=f"edit_close_{epid}", use_container_width=True):
+                        for p_entry in photo_entries:
+                            st.session_state.pop(f"edit_rem_{epid}_{p_entry['filename']}", None)
+                        for k_rm in (price_key, beds_key, baths_key, size_key):
+                            st.session_state.pop(k_rm, None)
+                        st.session_state.pop("agent_editing_pid", None)
+                        st.rerun()
 
     # ---------- Tab: notifications ----------
     with tab_notif:
