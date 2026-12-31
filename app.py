@@ -1108,6 +1108,77 @@ st.markdown(
         .pt-card-meta-block { min-height: auto; }
         .pt-card-price { font-size: 1.04rem; }
     }
+
+    /* ---------- Gallery st.dialog (Prime Time theme) ---------- */
+    .pt-dialog-header {
+        font-family: 'Cormorant Garamond', Georgia, serif;
+        font-size: 1.45rem;
+        font-weight: 700;
+        color: #0F2A4A;
+        line-height: 1.2;
+        margin-bottom: 10px;
+    }
+    .pt-dialog-main-img {
+        width: 100%;
+        height: 410px;
+        object-fit: contain;
+        background: #0B1F36;
+        border-radius: 12px;
+        display: block;
+    }
+    .pt-dialog-main-img-full {
+        width: 100%;
+        height: 72vh;
+        object-fit: contain;
+        background: #0B1F36;
+        border-radius: 12px;
+        display: block;
+    }
+    .pt-dialog-counter {
+        text-align: center;
+        font-size: 0.9rem;
+        font-weight: 700;
+        color: #0F2A4A;
+        margin: 8px 0 10px 0;
+    }
+    .pt-thumb-frame {
+        border-radius: 8px;
+        overflow: hidden;
+        border: 2px solid #E3E7ED;
+        margin-bottom: 4px;
+        background: #F7F4EE;
+    }
+    .pt-thumb-frame-active {
+        border: 2.5px solid #B08D57 !important;
+        box-shadow: 0 0 0 2px rgba(176, 141, 87, 0.22);
+    }
+    .pt-thumb-img {
+        width: 100%;
+        height: 58px;
+        object-fit: cover;
+        display: block;
+    }
+    .st-key-gal_fs_toggle {
+        margin-top: -46px !important;
+        margin-right: 10px !important;
+        position: relative !important;
+        z-index: 10 !important;
+        display: flex !important;
+        justify-content: flex-end !important;
+    }
+    .st-key-gal_fs_toggle button {
+        background: rgba(15, 42, 74, 0.85) !important;
+        color: #FFFFFF !important;
+        border: 1px solid rgba(176, 141, 87, 0.7) !important;
+        border-radius: 8px !important;
+        min-height: 34px !important;
+        padding: 4px 10px !important;
+        font-weight: 700 !important;
+    }
+    .st-key-gal_fs_toggle button:hover {
+        background: #B08D57 !important;
+        border-color: #B08D57 !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -2201,6 +2272,7 @@ with st.sidebar:
         st.session_state.pop("active_gallery_dialog", None)
         st.session_state.pop("gallery_photo_idx", None)
         st.session_state.pop("gallery_fullscreen", None)
+        st.session_state.pop("_gallery_last_pid", None)
         st.session_state.chat_id = None
         st.session_state.chat_started_at = ""
         try:
@@ -2542,6 +2614,7 @@ def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
                     }
                     st.session_state["gallery_photo_idx"] = 0
                     st.session_state["gallery_fullscreen"] = False
+                    st.session_state["_gallery_last_pid"] = pid
                     st.rerun()
             with b2:
                 book_clicked = st.button(
@@ -2660,6 +2733,152 @@ def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
         for col_slot, prop in zip(grid_cols, page_cards):
             with col_slot:
                 _render_single_buyer_card(prop, msg_idx)
+
+
+def _clear_gallery_dialog() -> None:
+    """Clear gallery dialog state on Close button, X click, or Esc dismiss."""
+    st.session_state.pop("active_gallery_dialog", None)
+    st.session_state["gallery_photo_idx"] = 0
+    st.session_state["gallery_fullscreen"] = False
+    st.session_state.pop("_gallery_last_pid", None)
+
+
+def _step_gallery_idx(delta: int, total: int) -> None:
+    cur = int(st.session_state.get("gallery_photo_idx", 0) or 0)
+    st.session_state["gallery_photo_idx"] = max(0, min(total - 1, cur + delta))
+
+
+def _set_gallery_idx(idx: int) -> None:
+    st.session_state["gallery_photo_idx"] = max(0, int(idx))
+
+
+def _toggle_gallery_fullscreen() -> None:
+    st.session_state["gallery_fullscreen"] = not bool(st.session_state.get("gallery_fullscreen"))
+
+
+@st.dialog("Property Photos", width="large", dismissible=True, on_dismiss=_clear_gallery_dialog)
+def _render_photo_gallery_dialog() -> None:
+    """Lazy-loaded large photo gallery modal with prev/next arrows, thumbnails, Zameen link & fullscreen."""
+    info = st.session_state.get("active_gallery_dialog") or {}
+    pid = str(info.get("property_id", "")).strip()
+    lookup_id = str(info.get("listing_id", "")).strip() or pid
+    area = str(info.get("area", "")).strip()
+    ptype = str(info.get("type", "")).strip().title()
+    listing = str(info.get("listing", "")).strip().upper()
+    listing_url = str(info.get("listing_url", "")).strip()
+
+    if st.session_state.get("_gallery_last_pid") != pid:
+        st.session_state["gallery_photo_idx"] = 0
+        st.session_state["gallery_fullscreen"] = False
+        st.session_state["_gallery_last_pid"] = pid
+
+    gallery_paths = [gp for gp in listings.get_listing_gallery_photos(lookup_id) if Path(gp).is_file()]
+    if not gallery_paths:
+        thumb_fallback = listings.get_listing_card_thumb(lookup_id)
+        if thumb_fallback and Path(thumb_fallback).is_file():
+            gallery_paths = [thumb_fallback]
+
+    is_full = bool(st.session_state.get("gallery_fullscreen"))
+    if is_full:
+        st.markdown(
+            '<style>'
+            '[data-testid="stDialog"] [role="dialog"] {'
+            'width: 96vw !important; max-width: 96vw !important; min-height: 92vh !important;'
+            '}'
+            '</style>',
+            unsafe_allow_html=True,
+        )
+
+    title_bits = [f"Property #{pid}"]
+    if area:
+        title_bits.append(area)
+    if ptype or listing:
+        title_bits.append(" · ".join(x for x in (ptype, listing) if x))
+    st.markdown(
+        f'<div class="pt-dialog-header">{html_lib.escape(" · ".join(title_bits))}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if not gallery_paths:
+        st.info("Photos coming soon.")
+        if st.button("Close", key="gal_close_empty", type="secondary"):
+            _clear_gallery_dialog()
+            st.rerun()
+        return
+
+    total = len(gallery_paths)
+    cur_idx = int(st.session_state.get("gallery_photo_idx", 0) or 0)
+    cur_idx = max(0, min(cur_idx, total - 1))
+    st.session_state["gallery_photo_idx"] = cur_idx
+
+    main_uri = _read_image_data_uri(gallery_paths[cur_idx])
+    c_prev, c_main, c_next = st.columns([0.7, 8.6, 0.7], vertical_alignment="center")
+    with c_prev:
+        st.button(
+            "‹",
+            key="gal_prev_btn",
+            disabled=(cur_idx <= 0),
+            on_click=_step_gallery_idx,
+            args=(-1, total),
+            use_container_width=True,
+            help="Previous photo",
+        )
+    with c_main:
+        if main_uri:
+            img_cls = "pt-dialog-main-img-full" if is_full else "pt-dialog-main-img"
+            st.markdown(
+                f'<img class="{img_cls}" src="{main_uri}" alt="Photo {cur_idx + 1} of {total}">',
+                unsafe_allow_html=True,
+            )
+            st.button(
+                "Exit Full Screen" if is_full else "⛶",
+                key="gal_fs_toggle",
+                on_click=_toggle_gallery_fullscreen,
+                help="Exit full screen" if is_full else "View full screen",
+            )
+        else:
+            st.info("Photo could not be loaded.")
+    with c_next:
+        st.button(
+            "›",
+            key="gal_next_btn",
+            disabled=(cur_idx >= total - 1),
+            on_click=_step_gallery_idx,
+            args=(1, total),
+            use_container_width=True,
+            help="Next photo",
+        )
+
+    st.markdown(f'<div class="pt-dialog-counter">{cur_idx + 1} / {total}</div>', unsafe_allow_html=True)
+
+    if not is_full and total > 1:
+        thumb_cols = st.columns(total, gap="small")
+        for i, (t_col, t_path) in enumerate(zip(thumb_cols, gallery_paths)):
+            t_uri = _read_image_data_uri(t_path)
+            with t_col:
+                frame_cls = "pt-thumb-frame pt-thumb-frame-active" if i == cur_idx else "pt-thumb-frame"
+                if t_uri:
+                    st.markdown(
+                        f'<div class="{frame_cls}"><img class="pt-thumb-img" src="{t_uri}" alt="Thumb {i + 1}"></div>',
+                        unsafe_allow_html=True,
+                    )
+                st.button(
+                    f"{i + 1}",
+                    key=f"gal_thumb_{pid}_{i}",
+                    type="primary" if i == cur_idx else "secondary",
+                    on_click=_set_gallery_idx,
+                    args=(i,),
+                    use_container_width=True,
+                )
+
+    foot_left, foot_right = st.columns([2, 1], gap="small")
+    with foot_left:
+        if _is_valid_zameen_url(listing_url):
+            st.link_button("View on Zameen.com ↗", listing_url, use_container_width=True)
+    with foot_right:
+        if st.button("Close", key="gal_close_btn", type="secondary", use_container_width=True):
+            _clear_gallery_dialog()
+            st.rerun()
 
 
 def _recent_user_uses_roman_urdu(messages: List[Dict[str, Any]]) -> bool:
@@ -2877,6 +3096,8 @@ for idx, msg in enumerate(st.session_state.messages):
 
 
 render_list_property_form()
+if st.session_state.get("active_gallery_dialog"):
+    _render_photo_gallery_dialog()
 
 
 # ==============================================================================

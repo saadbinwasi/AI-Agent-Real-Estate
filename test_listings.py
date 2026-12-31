@@ -257,7 +257,7 @@ def main() -> int:
         admin_src = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
         slack_src = (BASE_DIR / "slack_bot.py").read_text(encoding="utf-8")
         check(
-            "Owner listing prompt isolated to Web app.py; buyer carousel & Zameen link wired",
+            "Owner listing prompt isolated to Web app.py; buyer carousel, dialog gallery & Zameen link wired",
             "List My Property" not in inst_default
             and "List My Property" in inst_web
             and "allow_owner_listing=True" in app_src
@@ -268,6 +268,12 @@ def main() -> int:
             and "View on Zameen.com" in app_src
             and "View Photos" in app_src
             and "Book a Viewing" in app_src
+            and "@st.dialog(" in app_src
+            and "on_dismiss=_clear_gallery_dialog" in app_src
+            and "active_gallery_dialog" in app_src
+            and "gallery_fullscreen" in app_src
+            and "gallery_photo_idx" in app_src
+            and "_gallery_last_pid" in app_src
             and "_rebuild_search_tool_result" in app_src
             and "Pending Listings" in admin_src
             and "include_owner=True" in admin_src,
