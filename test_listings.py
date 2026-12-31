@@ -794,17 +794,49 @@ def main() -> int:
             and old_full_edge == 1600,
         )
 
-        # 25. admin.py wires tab_props Edit UI cleanly to listings.update_property_by_agent & list_property_photo_entries
+        # 25. admin.py wires row-based Edit column & st.dialog to update_property_by_agent & list_property_photo_entries
         admin_latest = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
+        admin_tree = ast.parse(admin_latest)
+        clear_ns: Dict[str, Any] = {
+            "st": type("_FakeSt", (), {
+                "session_state": {
+                    "active_edit_prop_dialog": {"property_id": "109", "agent_name": "Hamza"},
+                    "edit_price_109": "999999",
+                    "edit_beds_109": "5",
+                    "edit_baths_109": "4",
+                    "edit_size_109": "2000",
+                    "edit_rem_109_photo_1.jpg": True,
+                    "edit_upload_ver_109": 1,
+                    "admin_agent": "Hamza",
+                }
+            })()
+        }
+        for node in admin_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name == "_clear_edit_prop_dialog":
+                seg = ast.get_source_segment(admin_latest, node)
+                assert seg
+                exec(seg, clear_ns)
+                break
+        clear_ns["_clear_edit_prop_dialog"]()
+        ss_after_clear = clear_ns["st"].session_state
         check(
-            "admin.py wires tab_props Edit UI to update_property_by_agent and list_property_photo_entries",
-            "update_property_by_agent(" in admin_latest
+            "admin.py wires row Edit buttons and st.dialog cleanly (without old dropdown) and clears stale dialog state",
+            "row_edit_" in admin_latest
+            and "@st.dialog(\"Edit Property\"" in admin_latest
+            and "on_dismiss=_clear_edit_prop_dialog" in admin_latest
+            and "active_edit_prop_dialog" in admin_latest
+            and "agent_edit_select_" not in admin_latest
+            and "update_property_by_agent(" in admin_latest
             and "list_property_photo_entries(edit_prop)" in admin_latest
             and "agent_prop_edit_notice" in admin_latest
-            and "Edit Property" in admin_latest
             and "Read-only: ID #" in admin_latest
             and "Save Changes" in admin_latest
-            and "edit_rem_" in admin_latest,
+            and "edit_rem_" in admin_latest
+            and "active_edit_prop_dialog" not in ss_after_clear
+            and "edit_price_109" not in ss_after_clear
+            and "edit_rem_109_photo_1.jpg" not in ss_after_clear
+            and ss_after_clear.get("edit_upload_ver_109") == 2
+            and ss_after_clear.get("admin_agent") == "Hamza",
         )
 
     finally:
