@@ -1206,16 +1206,70 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
 # Super Admin Panel (Owner only)
 # ==============================================================================
 
+def _load_recent_guard_alerts(limit: int = 4) -> List[Dict[str, str]]:
+    """Read the most recent blocked/lockout rows from guard_log.csv (safe, redacted)."""
+    log_path = BASE_DIR / "guard_log.csv"
+    if not log_path.exists():
+        return []
+    rows: List[Dict[str, str]] = []
+    try:
+        with open(log_path, mode="r", encoding="utf-8") as f:
+            for r in csv.DictReader(f):
+                if str(r.get("action", "")).strip().lower() in ("blocked", "redacted"):
+                    rows.append(dict(r))
+    except Exception:
+        return []
+    return list(reversed(rows[-limit:]))
+
+
 def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
+    now = datetime.now()
+    today = now.date()
+    today_str = today.strftime("%Y-%m-%d")
+
+    try:
+        ensure_slots(14)
+    except Exception:
+        pass
+
+    all_slots = load_slots()
+    props_all = load_properties()
+    prop_by_id = {str(p.get("property_id", "")).strip(): p for p in props_all}
+    active_names_lower = {a["agent_name"].strip().lower() for a in agents if is_agent_active(a)}
+
+    upcoming_all: List[tuple[datetime, Dict[str, str]]] = []
+    for s in all_slots:
+        if str(s.get("status", "")).strip().lower() != "booked":
+            continue
+        dt = slot_datetime(s)
+        if dt and dt > now:
+            upcoming_all.append((dt, s))
+    upcoming_all.sort(key=lambda x: x[0])
+
+    free_today_all = sum(
+        1 for s in all_slots
+        if s.get("date", "").strip() == today_str
+        and str(s.get("status", "")).strip().lower() == "free"
+        and s.get("agent_name", "").strip().lower() in active_names_lower
+    )
+    avail_props = sum(1 for p in props_all if str(p.get("status", "")).strip().lower() == "available")
+    active_count = sum(1 for a in agents if is_agent_active(a))
+    inactive_count = len(agents) - active_count
+
+    # Hero card matching admin.py Navy/Gold/Ivory theme
     logo = f'<div class="hero-logo-wrap"><img src="{LOGO_URI}"></div>' if LOGO_URI else ""
     st.markdown(
         '<div class="hero-card"><div class="hero-main">'
         f'{logo}<div class="hero-left">'
-        '<div class="hero-eyebrow">Prime Time Properties</div>'
+        '<div class="hero-eyebrow">Prime Time Properties &middot; Owner Console</div>'
         '<div class="hero-title">Super Admin Panel</div>'
         '<div class="hero-gold-line"></div>'
-        '<div class="hero-pills"><span class="area-pill">Owner Access</span></div>'
-        '</div></div></div>',
+        '<div class="hero-chips"><span class="lang-chip">Owner Access</span>'
+        '<span class="lang-chip">Agency Overview</span></div>'
+        '</div></div>'
+        '<div class="hero-right">'
+        f'<span class="ready-pill"><span class="ready-dot"></span>{active_count} Active Agents</span>'
+        '</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -1228,18 +1282,117 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
             st.session_state.pop("admin_agent", None)
             st.rerun()
 
-    st.subheader("All Agents Overview")
-    overview_rows = []
-    for a in agents:
-        row = {
-            "Agent Name": a.get("agent_name", "").strip(),
-            "Status": "Active" if is_agent_active(a) else "Inactive",
-            "Areas": a.get("areas", "").strip(),
-        }
-        for d in DAYS:
-            row[d] = a.get(d, "off").strip() or "off"
-        overview_rows.append(row)
-    st.dataframe(overview_rows, use_container_width=True, hide_index=True)
+    # ---------- Top 4 KPI Stat Cards ----------
+    def _sa_stat(label: str, value: Any, sub: str) -> str:
+        return (
+            f'<div class="stat-card"><div class="stat-label">{esc(label)}</div>'
+            f'<div class="stat-value">{esc(str(value))}</div><div class="stat-sub">{esc(sub)}</div></div>'
+        )
+
+    st.markdown(
+        '<div class="stat-grid">'
+        + _sa_stat("Total Agents", f"{active_count}/{len(agents)}", "active / total agents")
+        + _sa_stat("Upcoming Bookings", len(upcoming_all), "agency-wide viewings")
+        + _sa_stat("Available Properties", f"{avail_props}/{len(props_all)}", "ready for viewings")
+        + _sa_stat("Free Slots Today", free_today_all, "across active agents")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    # ---------- Middle 2 Charts (Navy & Gold palette) ----------
+    import pandas as _pd
+    ch_left, ch_right = st.columns(2)
+    with ch_left:
+        with st.container(border=True):
+            st.markdown("**Weekly Bookings Trend**")
+            st.caption("Scheduled viewings over the next 7 days")
+            day_labels = []
+            day_counts = []
+            for i in range(7):
+                d = today + timedelta(days=i)
+                ds = d.strftime("%Y-%m-%d")
+                day_labels.append(d.strftime("%a %d"))
+                day_counts.append(sum(1 for dt, _ in upcoming_all if dt.strftime("%Y-%m-%d") == ds))
+            df_week = _pd.DataFrame({"Day": day_labels, "Bookings": day_counts}).set_index("Day")
+            st.area_chart(df_week, color="#B08D57", height=210)
+
+    with ch_right:
+        with st.container(border=True):
+            st.markdown("**Upcoming Bookings by Area**")
+            st.caption("Distribution across Karachi coverage areas")
+            area_counts: Dict[str, int] = {}
+            for _, s in upcoming_all:
+                pid = str(s.get("property_id", "")).strip()
+                area = str(prop_by_id.get(pid, {}).get("area", "Other") or "Other").strip()
+                area_counts[area] = area_counts.get(area, 0) + 1
+            if not area_counts:
+                for p in props_all:
+                    ar = str(p.get("area", "")).strip()
+                    if ar and ar not in area_counts:
+                        area_counts[ar] = 0
+            df_area = _pd.DataFrame(
+                {"Area": list(area_counts.keys()), "Bookings": list(area_counts.values())}
+            ).set_index("Area")
+            st.bar_chart(df_area, color="#0F2A4A", height=210)
+
+    # ---------- Bottom 3 Summary Cards ----------
+    b1, b2, b3 = st.columns(3)
+    with b1:
+        with st.container(border=True):
+            st.markdown("**Upcoming Viewings**")
+            if not upcoming_all:
+                empty_box("No upcoming viewings scheduled.")
+            else:
+                for dt, s in upcoming_all[:4]:
+                    cust = esc(s.get("customer_name", "Customer"))
+                    pid = esc(s.get("property_id", ""))
+                    ag = esc(s.get("agent_name", ""))
+                    when = esc(dt.strftime("%a %d %b, %I:%M %p"))
+                    st.markdown(
+                        f'<div style="padding:6px 0;border-bottom:1px solid #E3E7ED;font-size:0.88rem;">'
+                        f'<b>{cust}</b> &middot; Property {pid}'
+                        f'<div style="color:#6B7685;font-size:0.8rem;">{when} &middot; Agent: <b>{ag}</b></div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+    with b2:
+        with st.container(border=True):
+            st.markdown("**Security & Guard Alerts**")
+            alerts = _load_recent_guard_alerts(4)
+            if not alerts:
+                st.success("All clear — no recent guard blocks.")
+            else:
+                for al in alerts:
+                    st.markdown(
+                        f'<div style="padding:5px 8px;margin-bottom:6px;background:#FDF2F2;border-left:3px solid #B91C1C;border-radius:4px;font-size:0.82rem;">'
+                        f'<b>{esc(al.get("guard", "guard"))}</b> ({esc(al.get("surface", ""))}) &middot; {esc(al.get("action", ""))}'
+                        f'<div style="color:#6B7685;font-size:0.76rem;">{esc(al.get("time", ""))}</div>'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+    with b3:
+        with st.container(border=True):
+            st.markdown("**Quick Queue Summary**")
+            try:
+                all_fu = load_visible_followups(";".join(a.get("areas", "") for a in agents))
+                pending_fu = sum(1 for r in all_fu if r.get("status") == "pending_approval")
+            except Exception:
+                pending_fu = 0
+            try:
+                total_chats = len(load_chats())
+            except Exception:
+                total_chats = 0
+            st.markdown(
+                f'<div style="padding:6px 8px;margin-bottom:6px;background:#F7F4EE;border-radius:6px;font-size:0.88rem;">'
+                f'<b>Pending Follow-ups:</b> {pending_fu}</div>'
+                f'<div style="padding:6px 8px;margin-bottom:6px;background:#F7F4EE;border-radius:6px;font-size:0.88rem;">'
+                f'<b>Inactive Agents:</b> {inactive_count}</div>'
+                f'<div style="padding:6px 8px;background:#F7F4EE;border-radius:6px;font-size:0.88rem;">'
+                f'<b>Saved Conversations:</b> {total_chats}</div>',
+                unsafe_allow_html=True,
+            )
 
     if st.session_state.get("super_admin_notice"):
         st.success(st.session_state.pop("super_admin_notice"))
@@ -1256,7 +1409,22 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
         st.info("Add this to `.env` / Streamlit Secrets so the new agent's password persists across redeploys:")
         st.code(snippet, language="toml")
 
-    tab_add, tab_edit, tab_status = st.tabs(["Add New Agent", "Edit Agent Details", "Activate / Deactivate"])
+    tab_overview, tab_add, tab_edit, tab_status = st.tabs(
+        ["All Agents Overview", "Add New Agent", "Edit Agent Details", "Activate / Deactivate"]
+    )
+
+    with tab_overview:
+        overview_rows = []
+        for a in agents:
+            row = {
+                "Agent Name": a.get("agent_name", "").strip(),
+                "Status": "Active" if is_agent_active(a) else "Inactive",
+                "Areas": a.get("areas", "").strip(),
+            }
+            for d in DAYS:
+                row[d] = a.get(d, "off").strip() or "off"
+            overview_rows.append(row)
+        st.dataframe(overview_rows, use_container_width=True, hide_index=True)
 
     with tab_add:
         with st.form("add_agent_form"):
