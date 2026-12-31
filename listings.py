@@ -36,6 +36,7 @@ LISTINGS_DATA_DIR = BASE_DIR / "listings_data"
 PENDING_LISTINGS_CSV = LISTINGS_DATA_DIR / "pending_listings.csv"
 LISTING_OWNERS_CSV = LISTINGS_DATA_DIR / "listing_owners.csv"
 UPLOADS_DIR = BASE_DIR / "uploads"
+PROPERTY_EDITS_LOG = BASE_DIR / "property_edits.log"
 
 PENDING_FIELDNAMES = [
     "listing_id",
@@ -178,36 +179,41 @@ def _extract_photo_name_and_bytes(item: Any, index: int) -> Tuple[str, bytes]:
 
 def _prepare_clean_image_variants(
     photo_items: Iterable[Any],
+    start_index: int = 1,
+    min_photos: int = MIN_PHOTOS,
+    max_photos: int = MAX_PHOTOS,
 ) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
     """
-    Validate 1-6 JPG/PNG photos (<= 5 MB each), verify real image payload, apply EXIF orientation,
+    Validate JPG/PNG photos (<= 5 MB each), verify real image payload, apply EXIF orientation,
     strip all metadata, and return resized 1600px full + 800px thumbnail PNG/JPEG byte payloads.
     """
     items = list(photo_items or [])
-    if len(items) < MIN_PHOTOS:
-        return None, f"Please upload at least {MIN_PHOTOS} property photo."
-    if len(items) > MAX_PHOTOS:
-        return None, f"You can upload at most {MAX_PHOTOS} photos."
+    if len(items) < min_photos:
+        return None, f"Please upload at least {min_photos} property photo."
+    if len(items) > max_photos:
+        return None, f"You can upload at most {max_photos} photos."
 
     prepared: List[Dict[str, Any]] = []
-    for idx, item in enumerate(items, start=1):
+    for offset, item in enumerate(items):
+        idx = start_index + offset
+        display_num = offset + 1
         orig_name, raw_bytes = _extract_photo_name_and_bytes(item, idx)
         ext = Path(orig_name).suffix.lower()
         if ext not in ALLOWED_EXTENSIONS:
-            return None, f"Photo {idx} must be a JPG or PNG image."
+            return None, f"Photo {display_num} must be a JPG or PNG image."
         if len(raw_bytes) == 0:
-            return None, f"Photo {idx} is empty."
+            return None, f"Photo {display_num} is empty."
         if len(raw_bytes) > MAX_PHOTO_BYTES:
-            return None, f"Photo {idx} exceeds the 5 MB size limit."
+            return None, f"Photo {display_num} exceeds the 5 MB size limit."
 
         try:
             with Image.open(io.BytesIO(raw_bytes)) as probe:
                 fmt = (probe.format or "").upper()
                 if fmt not in ALLOWED_PIL_FORMATS:
-                    return None, f"Photo {idx} is not a valid JPG or PNG image."
+                    return None, f"Photo {display_num} is not a valid JPG or PNG image."
                 probe.verify()
         except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
-            return None, f"Photo {idx} could not be verified as a valid image."
+            return None, f"Photo {display_num} could not be verified as a valid image."
 
         try:
             with Image.open(io.BytesIO(raw_bytes)) as src:
@@ -709,3 +715,267 @@ def get_listing_gallery_photos(listing_id: str) -> List[str]:
         if candidate.is_file():
             paths.append(str(candidate))
     return paths
+
+
+def _resolve_photo_folder_id(prop: Dict[str, Any]) -> str:
+    """Return the uploads subfolder identifier for an approved owner listing or seed property."""
+    lid = _sanitize_listing_id(str(prop.get("listing_id", "") or ""))
+    pid = _sanitize_listing_id(str(prop.get("property_id", "") or ""))
+    if lid:
+        return lid
+    return pid
+
+
+def _thumb_filename_for(full_name: str) -> str:
+    safe_name = Path(full_name).name
+    if safe_name.startswith("photo_"):
+        return f"thumb_{safe_name[len('photo_'):]}"
+    return f"thumb_{safe_name}"
+
+
+def list_property_photo_entries(prop: Dict[str, Any]) -> List[Dict[str, str]]:
+    """
+    Return existing photo metadata dicts ({filename, full_path, thumb_path, folder_id})
+    for either an approved owner listing (uploads/<listing_id>/) or an old property (uploads/<property_id>/).
+    """
+    folder_id = _resolve_photo_folder_id(prop)
+    if not folder_id:
+        return []
+    folder = UPLOADS_DIR / folder_id
+    if not folder.is_dir():
+        return []
+
+    entries: List[Dict[str, str]] = []
+    for name in _ordered_photo_names(folder_id):
+        safe_name = Path(name).name
+        full_path = folder / safe_name
+        thumb_path = folder / _thumb_filename_for(safe_name)
+        has_full = full_path.is_file()
+        has_thumb = thumb_path.is_file()
+        if not has_full and not has_thumb:
+            continue
+        entries.append({
+            "filename": safe_name,
+            "full_path": str(full_path if has_full else thumb_path),
+            "thumb_path": str(thumb_path if has_thumb else full_path),
+            "folder_id": folder_id,
+        })
+    return entries
+
+
+def _append_property_edit_log(
+    agent_name: str,
+    property_id: str,
+    area: str,
+    changes: Dict[str, str],
+) -> None:
+    """Append an audit line recording who edited which property fields/photos and when (no PII)."""
+    PROPERTY_EDITS_LOG.parent.mkdir(parents=True, exist_ok=True)
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    detail = "; ".join(f"{k}={v}" for k, v in changes.items()) if changes else "no_field_changes"
+    line = f"{ts} | agent={agent_name} | property_id={property_id} | area={area} | {detail}\n"
+    with open(PROPERTY_EDITS_LOG, mode="a", encoding="utf-8") as f:
+        f.write(line)
+        f.flush()
+
+
+def update_property_by_agent(
+    agent_name: str,
+    property_id: str,
+    price_pkr: Any,
+    bedrooms: Any,
+    bathrooms: Any = "",
+    size_sqft: Any = "",
+    new_photos: Optional[Iterable[Any]] = None,
+    remove_photo_names: Optional[Iterable[str]] = None,
+) -> Dict[str, Any]:
+    """
+    Validate and save agent edits to a property in their assigned areas (price, bedrooms,
+    optional bathrooms/size_sqft, and safe add/remove photos). Re-checks agent active status
+    and area permission inside a lock, preserves all other CSV columns/rows, and logs edits.
+    """
+    clean_agent = str(agent_name or "").strip()
+    clean_pid = str(property_id or "").strip()
+    if not clean_agent:
+        return {"status": "error", "message": "Agent identity is required."}
+    if not clean_pid:
+        return {"status": "error", "message": "Property ID is required."}
+
+    with _locked_decision_section():
+        agents = agent.load_agents()
+        agent_row = next(
+            (a for a in agents if str(a.get("agent_name", "")).strip().lower() == clean_agent.lower()),
+            None,
+        )
+        if agent_row is None or not agent.is_agent_active(agent_row):
+            return {"status": "error", "message": "Only active agents can edit properties."}
+
+        props = agent.load_properties()
+        target = next((p for p in props if str(p.get("property_id", "")).strip() == clean_pid), None)
+        if target is None:
+            return {"status": "error", "message": f"Property '{clean_pid}' not found."}
+
+        if not area_covers(agent_row.get("areas", ""), target.get("area", "")):
+            return {
+                "status": "error",
+                "message": "You do not have permission to edit properties outside your assigned areas.",
+            }
+
+        clean_type = str(target.get("type", "")).strip().lower()
+
+        if isinstance(price_pkr, bool):
+            return {"status": "error", "message": "Price (PKR) must be a whole number."}
+        price_val, err = _parse_int_field(price_pkr, "Price (PKR)")
+        if err or price_val is None or price_val <= 0:
+            return {"status": "error", "message": err or "Price (PKR) must be greater than 0."}
+
+        if isinstance(bedrooms, bool):
+            return {"status": "error", "message": "Bedrooms must be a whole number."}
+        bed_val, err = _parse_int_field(bedrooms, "Bedrooms")
+        if err or bed_val is None:
+            return {"status": "error", "message": err or "Bedrooms must be a whole number."}
+        if clean_type == "plot":
+            if bed_val < 0:
+                return {"status": "error", "message": "Bedrooms must be 0 or more for a plot."}
+        elif bed_val < 1:
+            return {"status": "error", "message": "Bedrooms must be at least 1 (0 is allowed only for plots)."}
+
+        orig_bath_raw = str(target.get("bathrooms", "") if target.get("bathrooms", "") is not None else "").strip()
+        bath_raw = "" if bathrooms is None else str(bathrooms).replace(",", "").strip()
+        if isinstance(bathrooms, bool):
+            return {"status": "error", "message": "Bathrooms must be a whole number."}
+        bath_val: Any
+        if bath_raw == "":
+            if orig_bath_raw == "":
+                bath_val = ""
+            else:
+                return {"status": "error", "message": "Bathrooms cannot be cleared once set."}
+        else:
+            parsed_bath, err = _parse_int_field(bath_raw, "Bathrooms")
+            if err or parsed_bath is None:
+                return {"status": "error", "message": err or "Bathrooms must be a whole number."}
+            if clean_type == "plot":
+                if parsed_bath < 0:
+                    return {"status": "error", "message": "Bathrooms must be 0 or more for a plot."}
+            elif parsed_bath < 1:
+                return {"status": "error", "message": "Bathrooms must be at least 1 (0 is allowed only for plots)."}
+            bath_val = parsed_bath
+
+        orig_size_raw = str(target.get("size_sqft", "") if target.get("size_sqft", "") is not None else "").strip()
+        size_raw = "" if size_sqft is None else str(size_sqft).replace(",", "").strip()
+        if isinstance(size_sqft, bool):
+            return {"status": "error", "message": "Size (sq ft) must be a whole number."}
+        size_val: Any
+        if size_raw == "":
+            if orig_size_raw == "":
+                size_val = ""
+            else:
+                return {"status": "error", "message": "Size (sq ft) cannot be cleared once set."}
+        else:
+            parsed_size, err = _parse_int_field(size_raw, "Size (sq ft)")
+            if err or parsed_size is None or parsed_size <= 0:
+                return {"status": "error", "message": err or "Size (sq ft) must be greater than 0."}
+            size_val = parsed_size
+
+        folder_id = _resolve_photo_folder_id(target)
+        target_dir = UPLOADS_DIR / folder_id if folder_id else None
+        existing_entries = list_property_photo_entries(target)
+        existing_names = [e["filename"] for e in existing_entries]
+        remove_set = {Path(str(n).strip()).name for n in (remove_photo_names or []) if str(n).strip()}
+        removed_names = [n for n in existing_names if n in remove_set]
+        remaining_names = [n for n in existing_names if n not in remove_set]
+
+        incoming_photos = list(new_photos or [])
+        if len(remaining_names) + len(incoming_photos) > MAX_PHOTOS:
+            return {
+                "status": "error",
+                "message": (
+                    f"A property can have at most {MAX_PHOTOS} photos "
+                    f"(keeping {len(remaining_names)}, adding {len(incoming_photos)})."
+                ),
+            }
+
+        max_idx = 0
+        for fname in existing_names:
+            m = re.match(r"^(?:photo|thumb)_(\d+)\.", fname)
+            if m:
+                max_idx = max(max_idx, int(m.group(1)))
+        if target_dir is not None and target_dir.is_dir():
+            for disk_file in target_dir.iterdir():
+                m = re.match(r"^(?:photo|thumb)_(\d+)\.", disk_file.name)
+                if m:
+                    max_idx = max(max_idx, int(m.group(1)))
+
+        prepared_new: List[Dict[str, Any]] = []
+        if incoming_photos:
+            prepared_new, photo_err = _prepare_clean_image_variants(
+                incoming_photos,
+                start_index=max_idx + 1,
+                min_photos=0,
+                max_photos=MAX_PHOTOS - len(remaining_names),
+            )
+            if photo_err or prepared_new is None:
+                return {"status": "error", "message": photo_err or "Invalid photos."}
+
+        if target_dir is not None:
+            if prepared_new:
+                target_dir.mkdir(parents=True, exist_ok=True)
+                for p_item in prepared_new:
+                    (target_dir / p_item["full_name"]).write_bytes(p_item["full_bytes"])
+                    (target_dir / p_item["thumb_name"]).write_bytes(p_item["thumb_bytes"])
+            if removed_names and target_dir.is_dir():
+                for rem_name in removed_names:
+                    (target_dir / rem_name).unlink(missing_ok=True)
+                    (target_dir / _thumb_filename_for(rem_name)).unlink(missing_ok=True)
+
+        final_names = remaining_names + [p_item["full_name"] for p_item in prepared_new]
+        lid = _sanitize_listing_id(str(target.get("listing_id", "") or ""))
+        if lid and (removed_names or prepared_new) and PENDING_LISTINGS_CSV.exists():
+            pending_rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+            pending_changed = False
+            for r in pending_rows:
+                if str(r.get("listing_id", "")).strip() == lid:
+                    r["photo_files"] = ";".join(final_names)
+                    pending_changed = True
+                    break
+            if pending_changed:
+                _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, pending_rows)
+
+        changes: Dict[str, str] = {}
+        old_price = str(target.get("price_pkr", "")).strip()
+        old_bed = str(target.get("bedrooms", "")).strip()
+        if old_price != str(price_val):
+            changes["price_pkr"] = f"{old_price}->{price_val}"
+        if old_bed != str(bed_val):
+            changes["bedrooms"] = f"{old_bed}->{bed_val}"
+        if orig_bath_raw != str(bath_val):
+            changes["bathrooms"] = f"{orig_bath_raw or 'blank'}->{bath_val if bath_val != '' else 'blank'}"
+        if orig_size_raw != str(size_val):
+            changes["size_sqft"] = f"{orig_size_raw or 'blank'}->{size_val if size_val != '' else 'blank'}"
+        if prepared_new:
+            changes["photos_added"] = str(len(prepared_new))
+        if removed_names:
+            changes["photos_removed"] = str(len(removed_names))
+        if prepared_new or removed_names:
+            changes["photos_total"] = str(len(final_names))
+
+        target["price_pkr"] = price_val
+        target["bedrooms"] = bed_val
+        target["bathrooms"] = bath_val
+        target["size_sqft"] = size_val
+        agent.save_properties(props)
+
+        _append_property_edit_log(
+            agent_name=str(agent_row.get("agent_name", clean_agent)),
+            property_id=clean_pid,
+            area=str(target.get("area", "")),
+            changes=changes,
+        )
+
+        return {
+            "status": "success",
+            "property_id": clean_pid,
+            "changes": changes,
+            "photo_count": len(final_names),
+            "message": f"Updated Property #{clean_pid}.",
+        }

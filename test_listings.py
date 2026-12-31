@@ -46,6 +46,7 @@ def _snapshot_real_files() -> Dict[Path, str]:
         BASE_DIR / "staff_alerts.log",
         BASE_DIR / "guard_log.csv",
         BASE_DIR / "linked_customers.json",
+        BASE_DIR / "property_edits.log",
     ]
     return {p: _sha256_file(p) for p in files if p.is_file()}
 
@@ -87,6 +88,7 @@ def main() -> int:
     orig_pending = listings.PENDING_LISTINGS_CSV
     orig_owners = listings.LISTING_OWNERS_CSV
     orig_uploads = listings.UPLOADS_DIR
+    orig_edits_log = listings.PROPERTY_EDITS_LOG
     orig_durable_env = os.environ.get("DURABLE_STATE_DIR")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="pt_listings_test_"))
@@ -101,6 +103,7 @@ def main() -> int:
         listings.PENDING_LISTINGS_CSV = listings.LISTINGS_DATA_DIR / "pending_listings.csv"
         listings.LISTING_OWNERS_CSV = listings.LISTINGS_DATA_DIR / "listing_owners.csv"
         listings.UPLOADS_DIR = tmp_dir / "uploads"
+        listings.PROPERTY_EDITS_LOG = tmp_dir / "property_edits.log"
         os.environ["DURABLE_STATE_DIR"] = str(tmp_dir / "state")
 
         # 1. Existing properties.csv rows load cleanly with optional columns empty
@@ -597,6 +600,200 @@ def main() -> int:
             and st_new_search["locked_search_idx"] is None,
         )
 
+        # 19. Agent edits approved owner listing + preserves other rows/columns + writes audit log
+        sub_edit = listings.submit_listing(
+            "rent", "flat", "Clifton", 175000, 1400, 3, 2,
+            "Clifton Edit Owner", "03004440004",
+            [("orig1.jpg", valid_img), ("orig2.png", _make_png_bytes(1000, 800))],
+            submit_token="tok_edit_flat",
+        )
+        edit_lid = sub_edit["listing_id"]
+        app_edit = listings.approve_listing(edit_lid)
+        edit_pid = app_edit["property_id"]
+        before_other_rows = [p for p in agent.load_properties() if p["property_id"] != edit_pid]
+
+        res_auth_edit = listings.update_property_by_agent(
+            agent_name="Hamza",
+            property_id=edit_pid,
+            price_pkr="195000",
+            bedrooms="4",
+            bathrooms="3",
+            size_sqft="1650",
+            new_photos=[("added3.jpg", valid_img)],
+            remove_photo_names=["photo_1.jpg"],
+        )
+        after_all = agent.load_properties()
+        edited_prop = next(p for p in after_all if p["property_id"] == edit_pid)
+        after_other_rows = [p for p in after_all if p["property_id"] != edit_pid]
+        edit_entries = listings.list_property_photo_entries(edited_prop)
+        edit_entry_names = [e["filename"] for e in edit_entries]
+        log_text = listings.PROPERTY_EDITS_LOG.read_text(encoding="utf-8") if listings.PROPERTY_EDITS_LOG.exists() else ""
+        check(
+            "Authorized agent edits listing details/photos, preserves other rows, and logs audit trail",
+            res_auth_edit["status"] == "success"
+            and edited_prop["price_pkr"] == 195000
+            and edited_prop["bedrooms"] == 4
+            and edited_prop["bathrooms"] == 3
+            and edited_prop["size_sqft"] == 1650
+            and edited_prop["area"] == "Clifton"
+            and edited_prop["type"] == "flat"
+            and edited_prop["listing"] == "rent"
+            and after_other_rows == before_other_rows
+            and edit_entry_names == ["photo_2.png", "photo_3.jpg"]
+            and not (listings.UPLOADS_DIR / edit_lid / "photo_1.jpg").exists()
+            and not (listings.UPLOADS_DIR / edit_lid / "thumb_1.jpg").exists()
+            and (listings.UPLOADS_DIR / edit_lid / "thumb_3.jpg").exists()
+            and "agent=Hamza" in log_text
+            and f"property_id={edit_pid}" in log_text
+            and "price_pkr=175000->195000" in log_text,
+            f"photos={edit_entry_names}",
+        )
+
+        # 20. Out-of-area and inactive agents rejected by backend permission check with zero changes
+        csv_hash_before = _sha256_file(agent.PROPERTIES_CSV)
+        log_hash_before = _sha256_file(listings.PROPERTY_EDITS_LOG)
+        res_out_area = listings.update_property_by_agent(
+            agent_name="Saad",
+            property_id=edit_pid,
+            price_pkr=250000,
+            bedrooms=3,
+            bathrooms=2,
+            size_sqft=1500,
+        )
+        nn_old_prop = next(
+            p for p in agent.load_properties()
+            if listings.area_covers("North Nazimabad", p.get("area", ""))
+        )
+        res_inactive = listings.update_property_by_agent(
+            agent_name="Ayesha",
+            property_id=nn_old_prop["property_id"],
+            price_pkr=99000,
+            bedrooms=nn_old_prop["bedrooms"],
+            bathrooms=nn_old_prop.get("bathrooms", ""),
+            size_sqft=nn_old_prop.get("size_sqft", ""),
+        )
+        check(
+            "Out-of-area and inactive agents rejected cleanly with zero CSV/log changes",
+            res_out_area["status"] == "error"
+            and res_inactive["status"] == "error"
+            and _sha256_file(agent.PROPERTIES_CSV) == csv_hash_before
+            and _sha256_file(listings.PROPERTY_EDITS_LOG) == log_hash_before,
+        )
+
+        # 21. Plot edit allows 0 bedrooms and 0 bathrooms; rejects negative/non-numeric
+        res_plot_edit = listings.update_property_by_agent(
+            agent_name="Hamza",
+            property_id=new_pid,
+            price_pkr=52000000,
+            bedrooms=0,
+            bathrooms=0,
+            size_sqft=4500,
+        )
+        plot_prop_after = agent.search_properties(property_id=new_pid)["properties"][0]
+        res_plot_neg = listings.update_property_by_agent(
+            agent_name="Hamza",
+            property_id=new_pid,
+            price_pkr=52000000,
+            bedrooms=-1,
+            bathrooms=0,
+            size_sqft=4500,
+        )
+        check(
+            "Plot edit allows 0 bedrooms and 0 bathrooms and rejects negative counts",
+            res_plot_edit["status"] == "success"
+            and plot_prop_after["bedrooms"] == 0
+            and plot_prop_after["bathrooms"] == 0
+            and plot_prop_after["price_pkr"] == 52000000
+            and res_plot_neg["status"] == "error",
+        )
+
+        # 22. Old property price-only edit preserves blank size_sqft and bathrooms
+        old_seed_prop = next(
+            p for p in agent.load_properties()
+            if not p.get("listing_id")
+            and str(p.get("size_sqft", "")).strip() == ""
+            and str(p.get("bathrooms", "")).strip() == ""
+            and listings.area_covers("Clifton;DHA Phase 6;DHA Phase 7", p.get("area", ""))
+        )
+        old_seed_pid = old_seed_prop["property_id"]
+        orig_seed_price = int(old_seed_prop["price_pkr"])
+        res_old_price_only = listings.update_property_by_agent(
+            agent_name="Hamza",
+            property_id=old_seed_pid,
+            price_pkr=orig_seed_price + 50000,
+            bedrooms=old_seed_prop["bedrooms"],
+            bathrooms="",
+            size_sqft="",
+        )
+        old_seed_after = next(p for p in agent.load_properties() if p["property_id"] == old_seed_pid)
+        check(
+            "Old property price-only edit preserves blank size_sqft and bathrooms",
+            res_old_price_only["status"] == "success"
+            and old_seed_after["price_pkr"] == orig_seed_price + 50000
+            and old_seed_after["size_sqft"] == ""
+            and old_seed_after["bathrooms"] == "",
+            f"pid={old_seed_pid}",
+        )
+
+        # 23. Invalid numbers (0, negative, non-numeric) and bad/oversized/>6 photos rejected with zero changes
+        csv_hash_pre_invalid = _sha256_file(agent.PROPERTIES_CSV)
+        inv_zero_price = listings.update_property_by_agent("Hamza", old_seed_pid, 0, 3, "", "")
+        inv_neg_price = listings.update_property_by_agent("Hamza", old_seed_pid, -100, 3, "", "")
+        inv_str_price = listings.update_property_by_agent("Hamza", old_seed_pid, "abc", 3, "", "")
+        inv_zero_bed = listings.update_property_by_agent("Hamza", old_seed_pid, 250000, 0, "", "")
+        inv_zero_bath = listings.update_property_by_agent("Hamza", old_seed_pid, 250000, 3, 0, "")
+        inv_neg_size = listings.update_property_by_agent("Hamza", old_seed_pid, 250000, 3, 2, -50)
+        inv_bad_photo = listings.update_property_by_agent(
+            "Hamza", old_seed_pid, 250000, 3, "", "",
+            new_photos=[("fake.jpg", b"not an image")],
+        )
+        inv_big_photo = listings.update_property_by_agent(
+            "Hamza", old_seed_pid, 250000, 3, "", "",
+            new_photos=[("big.jpg", oversized)],
+        )
+        inv_too_many = listings.update_property_by_agent(
+            "Hamza", old_seed_pid, 250000, 3, "", "",
+            new_photos=[(f"p{i}.png", _make_png_bytes(300, 300)) for i in range(7)],
+        )
+        check(
+            "Zero, negative, non-numeric fields and invalid/oversized/>6 photos rejected with zero CSV changes",
+            all(
+                r["status"] == "error"
+                for r in (
+                    inv_zero_price, inv_neg_price, inv_str_price, inv_zero_bed,
+                    inv_zero_bath, inv_neg_size, inv_bad_photo, inv_big_photo, inv_too_many,
+                )
+            )
+            and _sha256_file(agent.PROPERTIES_CSV) == csv_hash_pre_invalid,
+        )
+
+        # 24. Old property photo add & remove works without losing existing photos and preserves EXIF stripping
+        res_old_add = listings.update_property_by_agent(
+            "Hamza", old_seed_pid, orig_seed_price + 50000, old_seed_prop["bedrooms"], "", "",
+            new_photos=[("seed1.jpg", valid_img), ("seed2.png", _make_png_bytes(900, 700))],
+        )
+        res_old_swap = listings.update_property_by_agent(
+            "Hamza", old_seed_pid, orig_seed_price + 50000, old_seed_prop["bedrooms"], "", "",
+            new_photos=[("seed3.jpg", valid_img)],
+            remove_photo_names=["photo_1.jpg"],
+        )
+        old_entries = listings.list_property_photo_entries(old_seed_after)
+        old_gallery = listings.get_listing_gallery_photos(old_seed_pid)
+        old_thumb = listings.get_listing_card_thumb(old_seed_pid)
+        with Image.open(old_gallery[-1]) as old_last_im:
+            old_exif_count = len(old_last_im.getexif())
+            old_full_edge = max(old_last_im.size)
+        check(
+            "Old property uploads/<pid>/ supports safe photo add & remove without losing existing photos",
+            res_old_add["status"] == "success"
+            and res_old_swap["status"] == "success"
+            and [e["filename"] for e in old_entries] == ["photo_2.png", "photo_3.jpg"]
+            and len(old_gallery) == 2
+            and old_thumb is not None and Path(old_thumb).name == "thumb_2.png"
+            and old_exif_count == 0
+            and old_full_edge == 1600,
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents
@@ -605,6 +802,7 @@ def main() -> int:
         listings.PENDING_LISTINGS_CSV = orig_pending
         listings.LISTING_OWNERS_CSV = orig_owners
         listings.UPLOADS_DIR = orig_uploads
+        listings.PROPERTY_EDITS_LOG = orig_edits_log
         if orig_durable_env is None:
             os.environ.pop("DURABLE_STATE_DIR", None)
         else:
