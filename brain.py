@@ -134,7 +134,7 @@ search_properties_declaration = types.FunctionDeclaration(
             ),
             "type": types.Schema(
                 type="STRING",
-                description="Property type: 'flat', 'house', or 'portion'.",
+                description="Property type: 'flat', 'house', 'portion', or 'plot'.",
             ),
             "listing": types.Schema(
                 type="STRING",
@@ -380,6 +380,11 @@ FAQ_RULES = """FAQ RULES:
 For general questions about visits (what to bring, how long, office time), fees and commission, rent (deposit, agreement), documents for buying, or the buying process (bargaining), call search_faq first with the key words of the question. Answer only from what it returns, in the customer's language, in plain text. Do not mention file names, headings or the word Source in your answer; just answer the question naturally. If the pieces do not answer the question, call search_faq once more with different words that mean the same thing. Search at most 2 times per question. If nothing fits, say you do not have that information and that our agent can tell them at the viewing. Never guess fees, percentages or documents. Never use search_faq for property search or booking.
 """
 
+OWNER_LISTING_WEB_RULE = """OWNER PROPERTY SUBMISSION (WEB APP ONLY):
+- If the user wants to list, sell, or rent out their OWN property (for example 'I want to sell my house', 'list my property', 'rent out my flat', 'apna flat rent par lagwana hai', 'apni property bechni hai', 'plot sale par lagana hai'), NEVER treat them as a buyer and NEVER call search_properties.
+- Reply politely in their language (English or Roman Urdu) letting them know they can submit their property details and photos for review using the "List My Property" button below.
+"""
+
 
 def build_calendar(now: Optional[datetime] = None) -> str:
     """Today plus the next 14 days, one per line, built by Python (never by Gemini)."""
@@ -398,11 +403,17 @@ def build_calendar(now: Optional[datetime] = None) -> str:
     return "\n".join(lines)
 
 
-def build_system_instruction(now: Optional[datetime] = None, include_faq: bool = True) -> str:
-    """Base rules + Python-made calendar + booking time rules (+ optional FAQ rules)."""
+def build_system_instruction(
+    now: Optional[datetime] = None,
+    include_faq: bool = True,
+    allow_owner_listing: bool = False,
+) -> str:
+    """Base rules + Python-made calendar + booking time rules (+ optional FAQ & web owner-listing rules)."""
     text = f"{BASE_INSTRUCTION}\nCALENDAR (made by Python):\n{build_calendar(now)}\n\n{BOOKING_TIME_RULES}"
     if include_faq:
         text = f"{text}\n{FAQ_RULES}"
+    if allow_owner_listing:
+        text = f"{text}\n{OWNER_LISTING_WEB_RULE}"
     return text
 
 

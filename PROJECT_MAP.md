@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), plus Property Listing Part 1 (`listings.py`, Pillow image pipeline, `test_listings.py`)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1 backend/image pipeline), plus Listings Part 2 (Web owner form, responsive buyer cards, Super Admin Pending Listings tab)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -95,7 +95,7 @@
 
 ### `brain.py`
 - `build_calendar(now)` — Builds 14-day calendar string. Called by `build_system_instruction`.
-- `build_system_instruction(now, include_faq)` — Builds full system prompt + rules. Called by `app.py`, `slack_bot.py`, `brain.py`.
+- `build_system_instruction(now, include_faq, allow_owner_listing)` — Builds full system prompt + rules (enables `OWNER_LISTING_WEB_RULE` only when `allow_owner_listing=True` in `app.py`). Called by `app.py`, `slack_bot.py`, `brain.py`.
 - `clean_reply(text)` — Strips markdown formatting from replies. Called by `app.py`, `slack_bot.py`, `brain.py`.
 - `format_tool_result(tool_name, result)` — One-line tool summary. Called by `app.py`, `brain.py`.
 - `is_connection_error(exc)` — Detects transient network errors. Called by `call_gemini_with_retry`, `app.py`, `slack_bot.py`.
@@ -106,7 +106,8 @@
 - `_start_stdio_mcp_server()` / `get_stdio_mcp_status()` — `@st.cache_resource` helper starting `desk_server.py --stdio` inside live Streamlit containers.
 - `format_links_markdown(text)`, `format_time_12h(time_str)`, `format_date_readable(date_str)`, `format_viewing_readable(value)` — Display formatters.
 - `get_properties_df()`, `get_viewings_df()`, `get_free_slots_data(date_str)` — Read-only UI table helpers.
-- `_rebuild_messages_and_contents(saved_chat)` — Restores UI messages and Gemini `Content` turns from `chat_logs/*.json`.
+- `_rebuild_search_tool_result(args, t_status, t_summary)` / `_rebuild_messages_and_contents(saved_chat)` — Restores UI messages, `search_properties` card payloads, `"List My Property"` intent flag, and Gemini `Content` turns from `chat_logs/*.json` across page refresh.
+- `_is_owner_listing_turn(user_text, assistant_text, tools)`, `_collect_buyer_cards(msg)`, `_render_single_buyer_card(prop, msg_idx)`, `_render_buyer_cards_for_message(msg, msg_idx)`, `render_list_property_form()` — Owner listing button/form (preserving inputs across validation errors, isolating owner PII from Gemini/`chat_logs`) and responsive Prime Time buyer cards (3-card initial cap + `"Show more"`, lazy `"View Photos"` gallery, `"Photos coming soon"` fallback, area-check `"Book a Viewing"`).
 - `_stable_action_key(chat_id, name, args)`, `_serialize_pending_checkpoint(...)`, `_deserialize_pending_action(checkpoint, chat_id)` — Crash-safe Rule 4 checkpoint serialization.
 - `_execute_ui_action_once(...)` — Runs Confirm/Cancel at most once via `durable.run_once(f"ui:{action_key}")`.
 - `persist_chat()` — Saves `chat_logs/<chat_id>.json` and `durable.save_web_session(...)`.
@@ -115,7 +116,7 @@
 
 ### `admin.py` & `pages/admin.py`
 - `pages/admin.py` — Sets `TZ="Asia/Karachi"` and runs `admin.py` via `runpy.run_path`.
-- `admin.py` helpers: `fmt_time`, `fmt_date`, `is_off`, `fmt_hours`, `hours_count`, `env_key`, `_get_owner_password`, `_load_agent_auth`, `_save_agent_password`, `_verify_agent_password`, `covers`, `slot_datetime`, `load_log` (`viewings_log.csv`), `load_seen`/`save_seen` (`admin_seen.json`), `load_chat_seen`/`save_chat_seen` (`admin_chats_seen.json`), `empty_box`, `chat_state`, `chat_title`, `short_time`, `rich_text`, `_load_property_areas_map`, `_agent_areas_text`, `load_visible_chats`, `open_chat`, `render_chat_card`, `render_transcript`, `render_conversations`, `open_followup`, `render_followups`, `render_login` (uses `hmac.compare_digest` + 60s lockout, blocks deactivated agents), `render_super_admin_panel` (Owner-only hero, 4 KPI cards, and add/edit/activate/deactivate tabs), `render_dashboard`, `stat`.
+- `admin.py` helpers: `fmt_time`, `fmt_date`, `is_off`, `fmt_hours`, `hours_count`, `env_key`, `_get_owner_password`, `_load_agent_auth`, `_save_agent_password`, `_verify_agent_password`, `covers`, `slot_datetime`, `load_log` (`viewings_log.csv`), `load_seen`/`save_seen` (`admin_seen.json`), `load_chat_seen`/`save_chat_seen` (`admin_chats_seen.json`), `empty_box`, `chat_state`, `chat_title`, `short_time`, `rich_text`, `_load_property_areas_map`, `_agent_areas_text`, `load_visible_chats`, `open_chat`, `render_chat_card`, `render_transcript`, `render_conversations`, `open_followup`, `render_followups`, `render_login` (uses `hmac.compare_digest` + 60s lockout, blocks deactivated agents), `render_super_admin_panel` (Owner-only hero, 4 KPI cards, add/edit/activate/deactivate tabs, and `Pending Listings` owner-contact + photo review/approve/reject tab), `render_dashboard`, `stat`.
 
 ### `desk_server.py` & `desk_client.py`
 - `desk_server.py`:

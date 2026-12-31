@@ -35,6 +35,7 @@ import re
 import secrets
 import time
 from datetime import datetime, timedelta
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 import streamlit as st
@@ -59,6 +60,12 @@ from followups import (
     get_chat_by_id,
     load_visible_followups,
     reject_followup,
+)
+from listings import (
+    approve_listing,
+    get_listing_gallery_photos,
+    load_pending_listings,
+    reject_listing,
 )
 import guards
 
@@ -1293,8 +1300,16 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
         st.info("Add this to `.env` / Streamlit Secrets so the new agent's password persists across redeploys:")
         st.code(snippet, language="toml")
 
-    tab_overview, tab_add, tab_edit, tab_status = st.tabs(
-        ["All Agents Overview", "Add New Agent", "Edit Agent Details", "Activate / Deactivate"]
+    pending_listings = load_pending_listings(status="pending", include_owner=True)
+
+    tab_overview, tab_add, tab_edit, tab_status, tab_pending = st.tabs(
+        [
+            "All Agents Overview",
+            "Add New Agent",
+            "Edit Agent Details",
+            "Activate / Deactivate",
+            f"Pending Listings ({len(pending_listings)})",
+        ]
     )
 
     with tab_overview:
@@ -1396,6 +1411,77 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
                         st.rerun()
                     else:
                         st.error(res.get("message", "Could not reactivate agent."))
+
+    with tab_pending:
+        if not pending_listings:
+            empty_box("No pending property listings awaiting review.")
+        else:
+            for item in pending_listings:
+                lid = str(item.get("listing_id", "")).strip()
+                area_txt = str(item.get("area", "")).strip()
+                ptype_txt = str(item.get("type", "")).strip().title()
+                list_txt = str(item.get("listing", "")).strip().upper()
+                try:
+                    price_fmt = f"PKR {int(str(item.get('price_pkr', '0')).strip()):,}"
+                except ValueError:
+                    price_fmt = f"PKR {item.get('price_pkr', '')}"
+                if str(item.get("listing", "")).strip().lower() == "rent":
+                    price_fmt += " / month"
+                size_txt = str(item.get("size_sqft", "")).strip()
+                beds_txt = str(item.get("bedrooms", "")).strip()
+                baths_txt = str(item.get("bathrooms", "")).strip()
+                owner_name_txt = str(item.get("owner_name", "")).strip() or "Unknown"
+                owner_phone_txt = str(item.get("owner_phone", "")).strip() or "Unknown"
+                created_txt = str(item.get("created_at", "")).strip()
+
+                with st.container(border=True):
+                    st.markdown(
+                        f'<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:6px;">'
+                        f'<div style="font-family:Cormorant Garamond,Georgia,serif;font-size:1.3rem;font-weight:700;color:#0F2A4A;">'
+                        f'{esc(lid)} &middot; {esc(area_txt)} ({esc(ptype_txt)} &middot; {esc(list_txt)})</div>'
+                        f'<div style="font-weight:700;color:#0F2A4A;">{esc(price_fmt)}</div>'
+                        f'</div>'
+                        f'<div style="color:#1B2430;font-size:0.9rem;margin-bottom:6px;">'
+                        f'Size: <b>{esc(size_txt)} sq ft</b> &middot; '
+                        f'Bedrooms: <b>{esc(beds_txt)}</b> &middot; '
+                        f'Bathrooms: <b>{esc(baths_txt)}</b> &middot; '
+                        f'Submitted: {esc(created_txt)}'
+                        f'</div>'
+                        f'<div style="padding:8px 12px;background:#F7F4EE;border:1px solid #E3E7ED;border-radius:8px;'
+                        f'font-size:0.88rem;margin-bottom:10px;">'
+                        f'<b>Owner Contact (Super Admin Only):</b> {esc(owner_name_txt)} &middot; {esc(owner_phone_txt)}'
+                        f'</div>',
+                        unsafe_allow_html=True,
+                    )
+
+                    gallery_imgs = [p for p in get_listing_gallery_photos(lid) if Path(p).is_file()]
+                    if gallery_imgs:
+                        for row_start in range(0, len(gallery_imgs), 3):
+                            chunk = gallery_imgs[row_start: row_start + 3]
+                            p_cols = st.columns(len(chunk))
+                            for p_col, p_path in zip(p_cols, chunk):
+                                with p_col:
+                                    st.image(p_path, use_container_width=True)
+                    else:
+                        st.caption("No uploaded photos found on disk.")
+
+                    a_col, r_col, _ = st.columns([1.3, 1.3, 4])
+                    with a_col:
+                        if st.button("Approve", key=f"sa_approve_listing_{lid}", type="primary", use_container_width=True):
+                            res = approve_listing(lid)
+                            if res.get("status") == "success":
+                                st.session_state["super_admin_notice"] = res.get("message", f"Approved {lid}.")
+                                st.rerun()
+                            else:
+                                st.error(res.get("message", "Could not approve listing."))
+                    with r_col:
+                        if st.button("Reject", key=f"sa_reject_listing_{lid}", type="secondary", use_container_width=True):
+                            res = reject_listing(lid)
+                            if res.get("status") == "success":
+                                st.session_state["super_admin_notice"] = res.get("message", f"Rejected {lid}.")
+                                st.rerun()
+                            else:
+                                st.error(res.get("message", "Could not reject listing."))
 
 
 # ==============================================================================

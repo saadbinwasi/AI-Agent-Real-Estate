@@ -17,6 +17,7 @@ from typing import Dict, List
 from PIL import Image
 
 import agent
+import brain
 import durable
 import listings
 
@@ -238,6 +239,27 @@ def main() -> int:
         check(
             "Missing/deleted photo files return None/[] cleanly without error",
             missing_thumb is None and missing_gallery == [],
+        )
+
+        # 9. Part 2 wiring: owner listing prompt isolated to Web (not Slack), plus app.py & admin.py UX guards
+        inst_default = brain.build_system_instruction(allow_owner_listing=False)
+        inst_web = brain.build_system_instruction(allow_owner_listing=True)
+        app_src = (BASE_DIR / "app.py").read_text(encoding="utf-8")
+        admin_src = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
+        slack_src = (BASE_DIR / "slack_bot.py").read_text(encoding="utf-8")
+        check(
+            "Owner listing prompt isolated to Web app.py; buyer cards & Super Admin Pending Listings wired",
+            "List My Property" not in inst_default
+            and "List My Property" in inst_web
+            and "allow_owner_listing=True" in app_src
+            and "allow_owner_listing" not in slack_src
+            and "Photos coming soon" in app_src
+            and "Show more" in app_src
+            and "View Photos" in app_src
+            and "Book a Viewing" in app_src
+            and "_rebuild_search_tool_result" in app_src
+            and "Pending Listings" in admin_src
+            and "include_owner=True" in admin_src,
         )
 
     finally:
