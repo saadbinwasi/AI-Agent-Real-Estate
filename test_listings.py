@@ -487,6 +487,116 @@ def main() -> int:
             and should_show_fn(convo, 10) is True,
         )
 
+        # 18. Fix 2: _derive_card_booking_state & durable card_selections persistence across refresh
+        lock_ns: Dict[str, Any] = {"Any": Any, "Dict": Dict, "List": List, "Optional": Any, "re": re}
+        exec("from typing import Any, Dict, List, Optional\n", lock_ns)
+        lock_wanted = {
+            "_collect_buyer_cards",
+            "_is_explicit_reshow_request",
+            "_message_should_show_cards",
+            "_is_change_of_mind_message",
+            "_derive_card_booking_state",
+        }
+        for node in app_tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name in lock_wanted:
+                seg = ast.get_source_segment(app_src, node)
+                assert seg
+                exec(seg, lock_ns)
+        derive_fn = lock_ns["_derive_card_booking_state"]
+
+        base_search_msgs = [
+            {"role": "user", "content": "Clifton mein rent ke flats dikhao"},
+            {
+                "role": "assistant",
+                "content": "Clifton mein yeh flats hain.",
+                "tools": [{"name": "search_properties", "args": {"area": "Clifton", "listing": "rent"}, "result": {"status": "success", "properties": [p109, p130]}}],
+            },
+        ]
+        sel_click = {"search_msg_idx": 1, "property_id": "109", "after_msg_count": 2}
+        # Persist selection via durable.save_state & reload (simulated page refresh)
+        durable.save_state("card_selections", "CH-TESTCARD1", sel_click)
+        reloaded_sel = durable.load_state("card_selections", "CH-TESTCARD1")
+        st_click = derive_fn(base_search_msgs, None, reloaded_sel)
+        st_pending = derive_fn(
+            base_search_msgs + [{"role": "assistant", "content": "Please review...", "is_staged": True}],
+            pending_action={"name": "book_viewing", "args": {"property_id": "109"}},
+            card_selection=reloaded_sel,
+        )
+        # Confirmed booking locks group 1 on 109
+        confirmed_msgs = base_search_msgs + [
+            {
+                "role": "assistant",
+                "content": "Confirmed.",
+                "booking_success": "Booking PT-TST111 confirmed",
+                "tools": [{"name": "book_viewing", "args": {"property_id": "109"}, "result": {"status": "success", "booking_id": "PT-TST111", "message": "Viewing confirmed for Property ID 109"}}],
+            }
+        ]
+        st_confirmed = derive_fn(confirmed_msgs, None, None)
+
+        # Unlock scenarios before confirm:
+        st_confirm_cancel = derive_fn(
+            base_search_msgs + [{"role": "assistant", "content": "Cancelled.", "tools": [{"name": "book_viewing", "args": {"property_id": "109"}, "result": {"status": "cancelled"}}]}],
+            None,
+            sel_click,
+        )
+        st_book_fail = derive_fn(
+            base_search_msgs + [{"role": "assistant", "content": "Slot taken.", "tools": [{"name": "book_viewing", "args": {"property_id": "109"}, "result": {"status": "error"}}]}],
+            None,
+            sel_click,
+        )
+        st_turn_error = derive_fn(
+            base_search_msgs + [{"role": "assistant", "content": "API quota exceeded", "error": True}],
+            None,
+            sel_click,
+        )
+        st_change_mind = derive_fn(
+            base_search_msgs + [{"role": "user", "content": "Actually I changed my mind, show another property"}],
+            None,
+            sel_click,
+        )
+
+        # Cancel_viewing unlock: DIFFERENT property keeps 109 locked; SAME property (via message text, no property_id key!) unlocks
+        st_cancel_other = derive_fn(
+            confirmed_msgs + [
+                {"role": "assistant", "content": "Cancelled 130.", "tools": [{"name": "cancel_viewing", "args": {"booking_id": "PT-OLD999"}, "result": {"status": "success", "booking_id": "PT-OLD999", "message": "Your viewing (Booking ID PT-OLD999) for Property ID 130 has been successfully cancelled."}}]}
+            ],
+            None,
+            None,
+        )
+        st_cancel_same = derive_fn(
+            confirmed_msgs + [
+                {"role": "assistant", "content": "Cancelled 109.", "tools": [{"name": "cancel_viewing", "args": {"booking_id": "PT-TST111"}, "result": {"status": "success", "booking_id": "PT-TST111", "message": "Your viewing (Booking ID PT-TST111) for Property ID 109 has been successfully cancelled."}}]}
+            ],
+            None,
+            None,
+        )
+        # New property search renders active buttons
+        st_new_search = derive_fn(
+            confirmed_msgs + [
+                {"role": "user", "content": "Gulshan mein rent ke flats dikhao"},
+                {"role": "assistant", "content": "Gulshan list.", "tools": [{"name": "search_properties", "args": {"area": "Gulshan-e-Iqbal", "listing": "rent"}, "result": {"status": "success", "properties": [p101]}}]},
+            ],
+            None,
+            sel_click,
+        )
+        check(
+            "_derive_card_booking_state locks/labels Selected, persists via durable, and enforces smart unlock rules",
+            st_click["locked_search_idx"] == 1
+            and st_click["selected_pid"] == "109"
+            and st_pending["locked_search_idx"] == 1
+            and st_pending["selected_pid"] == "109"
+            and st_confirmed["locked_search_idx"] == 1
+            and st_confirmed["selected_pid"] == "109"
+            and st_confirm_cancel["locked_search_idx"] is None
+            and st_book_fail["locked_search_idx"] is None
+            and st_turn_error["locked_search_idx"] is None
+            and st_change_mind["locked_search_idx"] is None
+            and st_cancel_other["locked_search_idx"] == 1
+            and st_cancel_other["selected_pid"] == "109"
+            and st_cancel_same["locked_search_idx"] is None
+            and st_new_search["locked_search_idx"] is None,
+        )
+
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents

@@ -1625,6 +1625,9 @@ if "pending_checkpoint" not in st.session_state:
 if "pending_resume_checkpoint" not in st.session_state:
     st.session_state.pending_resume_checkpoint = None
 
+if "active_card_selection" not in st.session_state:
+    st.session_state.active_card_selection = None
+
 if "guard_user_id" not in st.session_state:
     st.session_state.guard_user_id = str(uuid.uuid4())
 
@@ -1671,6 +1674,12 @@ if "session_bootstrapped" not in st.session_state:
                     elif cp_status == "tool_done" and isinstance(cp.get("tool_result"), dict):
                         st.session_state.pending_resume_checkpoint = cp
                         st.session_state.pending_checkpoint = cp
+            try:
+                saved_sel = durable.load_state("card_selections", qp_chat)
+                if isinstance(saved_sel, dict) and saved_sel.get("property_id"):
+                    st.session_state.active_card_selection = saved_sel
+            except Exception:
+                pass
 
 
 def persist_chat() -> None:
@@ -1689,6 +1698,14 @@ def persist_chat() -> None:
                 [],
                 pending_checkpoint=st.session_state.get("pending_checkpoint"),
             )
+        except Exception:
+            pass
+        try:
+            sel = st.session_state.get("active_card_selection")
+            if isinstance(sel, dict) and sel.get("property_id"):
+                durable.save_state("card_selections", st.session_state.chat_id, sel)
+            else:
+                durable.clear_state("card_selections", st.session_state.chat_id)
         except Exception:
             pass
 
@@ -2308,6 +2325,7 @@ with st.sidebar:
         if st.session_state.chat_id:
             try:
                 durable.save_web_checkpoint(st.session_state.chat_id, None)
+                durable.clear_state("card_selections", st.session_state.chat_id)
             except Exception:
                 pass
         st.session_state.messages = []
@@ -2316,6 +2334,7 @@ with st.sidebar:
         st.session_state.pending_submitting = None
         st.session_state.pending_checkpoint = None
         st.session_state.pending_resume_checkpoint = None
+        st.session_state.active_card_selection = None
         st.session_state.landing_input = ""
         st.session_state.show_list_property_form = False
         st.session_state.listing_submitting = False
@@ -2575,7 +2594,11 @@ def _read_image_data_uri(file_path: str) -> Optional[str]:
         return None
 
 
-def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
+def _render_single_buyer_card(
+    prop: Dict[str, Any],
+    msg_idx: int,
+    lock_state: Optional[Dict[str, Any]] = None,
+) -> None:
     """Render one fixed-height Prime Time property card inside the 3-card horizontal row."""
     pid = str(prop.get("property_id", "")).strip()
     area = str(prop.get("area", "")).strip()
@@ -2586,6 +2609,13 @@ def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
     data_uri = _read_image_data_uri(thumb_path) if thumb_path else None
     has_photos = bool(data_uri)
     warn_key = f"book_area_warn_{msg_idx}_{pid}"
+    is_group_locked = bool(
+        isinstance(lock_state, dict) and lock_state.get("locked_search_idx") == msg_idx
+    )
+    is_chosen = bool(
+        is_group_locked and str(lock_state.get("selected_pid", "")).strip() == pid
+    )
+    book_btn_label = "Selected" if is_chosen else "Book a Viewing"
 
     with st.container(border=True):
         st.markdown('<div class="pt-buyer-card-marker"></div>', unsafe_allow_html=True)
@@ -2671,20 +2701,22 @@ def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
                     st.rerun()
             with b2:
                 book_clicked = st.button(
-                    "Book a Viewing",
+                    book_btn_label,
                     key=f"book_card_{msg_idx}_{pid}",
                     type="primary",
+                    disabled=is_group_locked,
                     use_container_width=True,
                 )
         else:
             book_clicked = st.button(
-                "Book a Viewing",
+                book_btn_label,
                 key=f"book_card_{msg_idx}_{pid}",
                 type="primary",
+                disabled=is_group_locked,
                 use_container_width=True,
             )
 
-        if book_clicked:
+        if book_clicked and not is_group_locked:
             covering = agent.agents_for_area(area) if area else []
             if not covering:
                 st.session_state[warn_key] = (
@@ -2712,6 +2744,11 @@ def _render_single_buyer_card(prop: Dict[str, Any], msg_idx: int) -> None:
                         )
                         if getattr(last_turn, "role", None) == "model" and has_fc:
                             st.session_state.gemini_contents.pop()
+                st.session_state["active_card_selection"] = {
+                    "search_msg_idx": msg_idx,
+                    "property_id": pid,
+                    "after_msg_count": len(st.session_state.messages),
+                }
                 book_prompt = f"I would like to book a viewing for Property {pid} in {area}."
                 st.session_state.messages.append({"role": "user", "content": book_prompt})
                 if not st.session_state.chat_id:
@@ -2806,7 +2843,191 @@ def _message_should_show_cards(messages: List[Dict[str, Any]], idx: int) -> bool
     return False
 
 
-def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
+def _is_change_of_mind_message(user_text: str) -> bool:
+    """Return True if user expresses changing mind, skipping, or wanting a different property before confirm."""
+    u = " ".join(str(user_text or "").lower().split())
+    if not u:
+        return False
+    phrases = (
+        "changed my mind",
+        "change my mind",
+        "never mind",
+        "nevermind",
+        "don't book",
+        "do not book",
+        "dont book",
+        "cancel booking",
+        "skip booking",
+        "not interested",
+        "another property",
+        "different property",
+        "other property",
+        "something else",
+        "irada badal",
+        "nahi book",
+        "book mat",
+        "book nahi",
+        "mat book",
+        "rehne do",
+        "rehne dein",
+        "chhor do",
+        "chhor dein",
+        "koi aur property",
+        "doosri property",
+        "dusri property",
+        "aur dikhao",
+    )
+    return any(p in u for p in phrases)
+
+
+def _derive_card_booking_state(
+    messages: List[Dict[str, Any]],
+    pending_action: Optional[Dict[str, Any]] = None,
+    card_selection: Optional[Dict[str, Any]] = None,
+    viewings_by_bid: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """
+    Compute which search result message (if any) currently has its 'Book a Viewing' buttons locked
+    and which property_id should display 'Selected'.
+
+    Unlocks cleanly on Confirm Cancel, booking failure, turn API/quota error, customer change-of-mind
+    or pending-confirm interruption, same-property cancel_viewing, or a newer property search.
+    """
+    bid_to_pid: Dict[str, str] = {
+        str(k).strip().upper(): str(v).strip()
+        for k, v in (viewings_by_bid or {}).items()
+        if str(k).strip() and str(v).strip()
+    }
+    search_card_pids: Dict[int, set[str]] = {}
+    last_shown_idx: Optional[int] = None
+
+    locked_idx: Optional[int] = None
+    selected_pid: Optional[str] = None
+    is_confirmed = False
+    sel_after_count = 0
+
+    if isinstance(card_selection, dict) and str(card_selection.get("property_id", "")).strip():
+        raw_idx = card_selection.get("search_msg_idx")
+        if raw_idx is not None:
+            locked_idx = int(raw_idx)
+        selected_pid = str(card_selection.get("property_id", "")).strip()
+        sel_after_count = int(card_selection.get("after_msg_count", 0) or 0)
+
+    def _find_search_idx_for_pid(pid: str, before_idx: int) -> Optional[int]:
+        for s_idx in sorted(search_card_pids.keys(), reverse=True):
+            if s_idx <= before_idx and pid in search_card_pids[s_idx]:
+                return s_idx
+        return last_shown_idx
+
+    def _extract_pid(text: Any) -> str:
+        m = re.search(r"\bProperty(?:\s+ID)?\s+#?(\w+)\b", str(text or ""), re.IGNORECASE)
+        return m.group(1).strip() if m else ""
+
+    def _extract_bid(text: Any) -> str:
+        m = re.search(r"\b(PT-[A-Z0-9]{4,10})\b", str(text or ""), re.IGNORECASE)
+        return m.group(1).strip().upper() if m else ""
+
+    for i, m in enumerate(messages or []):
+        if _message_should_show_cards(messages, i):
+            pids_here = {
+                str(p.get("property_id", "")).strip()
+                for p in _collect_buyer_cards(m)
+                if str(p.get("property_id", "")).strip()
+            }
+            search_card_pids[i] = pids_here
+            last_shown_idx = i
+            if locked_idx is not None and i > locked_idx:
+                locked_idx = None
+                selected_pid = None
+                is_confirmed = False
+
+        role = m.get("role")
+        if role == "user":
+            if selected_pid is not None and not is_confirmed and i >= sel_after_count:
+                prev_staged = i > 0 and bool(messages[i - 1].get("is_staged"))
+                if _is_change_of_mind_message(str(m.get("content", ""))) or prev_staged:
+                    locked_idx = None
+                    selected_pid = None
+                    is_confirmed = False
+            continue
+
+        if role != "assistant":
+            continue
+
+        if m.get("error"):
+            if selected_pid is not None and not is_confirmed and i >= sel_after_count:
+                locked_idx = None
+                selected_pid = None
+                is_confirmed = False
+            continue
+
+        for t in (m.get("tools") or []):
+            t_name = str(t.get("name", ""))
+            t_args = t.get("args") or {}
+            t_res = t.get("result") or {}
+            t_status = str(t_res.get("status", "")).strip().lower() if isinstance(t_res, dict) else ""
+
+            if t_name == "book_viewing":
+                b_pid = str(t_args.get("property_id") or "").strip()
+                if not b_pid and isinstance(t_res, dict):
+                    b_pid = _extract_pid(t_res.get("message")) or _extract_pid(t.get("summary"))
+                b_bid = ""
+                if isinstance(t_res, dict):
+                    b_bid = str(t_res.get("booking_id") or "").strip().upper() or _extract_bid(t_res.get("message"))
+                if not b_bid:
+                    b_bid = _extract_bid(t.get("summary"))
+                if b_bid and b_pid:
+                    bid_to_pid[b_bid] = b_pid
+
+                if t_status == "success" and b_pid:
+                    selected_pid = b_pid
+                    is_confirmed = True
+                    if locked_idx is None:
+                        locked_idx = _find_search_idx_for_pid(b_pid, i)
+                elif t_status in ("cancelled", "error") and i >= sel_after_count and not is_confirmed:
+                    locked_idx = None
+                    selected_pid = None
+                    is_confirmed = False
+
+            elif t_name == "cancel_viewing" and t_status == "success":
+                c_pid = str(t_res.get("property_id") or "").strip() if isinstance(t_res, dict) else ""
+                if not c_pid and isinstance(t_res, dict):
+                    c_pid = _extract_pid(t_res.get("message"))
+                if not c_pid:
+                    c_pid = _extract_pid(t.get("summary"))
+                c_bid = str(t_args.get("booking_id") or "").strip().upper()
+                if not c_bid and isinstance(t_res, dict):
+                    c_bid = str(t_res.get("booking_id") or "").strip().upper() or _extract_bid(t_res.get("message"))
+                if not c_bid:
+                    c_bid = _extract_bid(t.get("summary"))
+                if not c_pid and c_bid:
+                    c_pid = bid_to_pid.get(c_bid, "")
+
+                if selected_pid is not None and c_pid and c_pid == selected_pid and i >= sel_after_count:
+                    locked_idx = None
+                    selected_pid = None
+                    is_confirmed = False
+
+    if isinstance(pending_action, dict) and pending_action.get("name") == "book_viewing":
+        pa_pid = str((pending_action.get("args") or {}).get("property_id") or "").strip()
+        if pa_pid:
+            selected_pid = pa_pid
+            is_confirmed = False
+            if locked_idx is None:
+                locked_idx = _find_search_idx_for_pid(pa_pid, len(messages or []))
+
+    return {
+        "locked_search_idx": locked_idx,
+        "selected_pid": selected_pid,
+        "is_confirmed": is_confirmed,
+    }
+
+
+def _render_buyer_cards_for_message(
+    msg: Dict[str, Any],
+    msg_idx: int,
+    lock_state: Optional[Dict[str, Any]] = None,
+) -> None:
     cards = _collect_buyer_cards(msg)
     if not cards:
         return
@@ -2834,7 +3055,7 @@ def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
             grid_cols = st.columns(per_page, gap="medium")
             for col_slot, prop in zip(grid_cols, page_cards):
                 with col_slot:
-                    _render_single_buyer_card(prop, msg_idx)
+                    _render_single_buyer_card(prop, msg_idx, lock_state=lock_state)
         with col_next:
             if st.button(
                 "›",
@@ -2855,7 +3076,7 @@ def _render_buyer_cards_for_message(msg: Dict[str, Any], msg_idx: int) -> None:
         grid_cols = st.columns(per_page, gap="medium")
         for col_slot, prop in zip(grid_cols, page_cards):
             with col_slot:
-                _render_single_buyer_card(prop, msg_idx)
+                _render_single_buyer_card(prop, msg_idx, lock_state=lock_state)
 
 
 def _clear_gallery_dialog() -> None:
@@ -3157,6 +3378,36 @@ def render_list_property_form() -> None:
                 st.rerun()
 
 
+_has_cancel_tool = any(
+    str(t.get("name", "")) == "cancel_viewing"
+    for m in st.session_state.messages
+    for t in (m.get("tools") or [])
+)
+_viewings_bid_map: Dict[str, str] = {}
+if _has_cancel_tool:
+    try:
+        for _vr in agent.load_viewings():
+            _bid = str(_vr.get("booking_id", "")).strip().upper()
+            _pid = str(_vr.get("property_id", "")).strip()
+            if _bid and _pid:
+                _viewings_bid_map[_bid] = _pid
+    except Exception:
+        pass
+
+_card_lock_state = _derive_card_booking_state(
+    st.session_state.messages,
+    pending_action=st.session_state.get("pending_action"),
+    card_selection=st.session_state.get("active_card_selection"),
+    viewings_by_bid=_viewings_bid_map,
+)
+if _card_lock_state.get("locked_search_idx") is None and st.session_state.get("active_card_selection") is not None:
+    st.session_state.active_card_selection = None
+    if st.session_state.chat_id:
+        try:
+            durable.clear_state("card_selections", st.session_state.chat_id)
+        except Exception:
+            pass
+
 for idx, msg in enumerate(st.session_state.messages):
     role = msg.get("role", "assistant")
     avatar = PT_AVATAR_URI if role == "assistant" else None
@@ -3189,7 +3440,7 @@ for idx, msg in enumerate(st.session_state.messages):
 
     if role == "assistant" and not msg.get("error"):
         if _message_should_show_cards(st.session_state.messages, idx):
-            _render_buyer_cards_for_message(msg, idx)
+            _render_buyer_cards_for_message(msg, idx, lock_state=_card_lock_state)
         if msg.get("show_list_property_btn"):
             if st.button("List My Property", key=f"list_prop_btn_{idx}", type="primary"):
                 st.session_state["show_list_property_form"] = True
@@ -3382,6 +3633,16 @@ if chat_started:
 active_prompt = landing_prompt or bottom_input
 if active_prompt:
     if st.session_state.pending_action is not None or st.session_state.pending_checkpoint is not None:
+        if (
+            isinstance(st.session_state.pending_action, dict)
+            and st.session_state.pending_action.get("name") == "book_viewing"
+        ):
+            st.session_state.active_card_selection = None
+            if st.session_state.chat_id:
+                try:
+                    durable.clear_state("card_selections", st.session_state.chat_id)
+                except Exception:
+                    pass
         st.session_state.pending_action = None
         st.session_state.pending_submitting = None
         st.session_state.pending_checkpoint = None
