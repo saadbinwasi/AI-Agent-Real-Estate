@@ -15,3 +15,5 @@ state/
 *.bak
 faq.csv
 agent_auth.json
+listings_data/
+uploads/

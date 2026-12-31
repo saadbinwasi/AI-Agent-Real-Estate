@@ -1,0 +1,594 @@
+"""
+listings.py - Owner property submission, review queue, PII isolation, and safe photo processing.
+
+Stores pending property metadata in listings_data/pending_listings.csv and owner PII
+in listings_data/listing_owners.csv (both gitignored). Properties enter properties.csv
+ONLY when approved by the Owner (Super Admin), without exposing owner contact info.
+"""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import os
+import re
+import secrets
+import tempfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Tuple
+
+from PIL import Image, ImageOps, UnidentifiedImageError
+
+import agent
+import durable
+
+BASE_DIR = Path(__file__).resolve().parent
+LISTINGS_DATA_DIR = BASE_DIR / "listings_data"
+PENDING_LISTINGS_CSV = LISTINGS_DATA_DIR / "pending_listings.csv"
+LISTING_OWNERS_CSV = LISTINGS_DATA_DIR / "listing_owners.csv"
+UPLOADS_DIR = BASE_DIR / "uploads"
+
+PENDING_FIELDNAMES = [
+    "listing_id",
+    "listing",
+    "type",
+    "area",
+    "price_pkr",
+    "size_sqft",
+    "bedrooms",
+    "bathrooms",
+    "photo_files",
+    "status",
+    "created_at",
+    "reviewed_at",
+    "approved_property_id",
+]
+
+OWNER_FIELDNAMES = [
+    "listing_id",
+    "owner_name",
+    "owner_phone",
+]
+
+ALLOWED_LISTINGS = ("rent", "sale")
+ALLOWED_TYPES = ("flat", "house", "portion", "plot")
+ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
+ALLOWED_PIL_FORMATS = {"JPEG", "PNG"}
+
+MIN_PHOTOS = 1
+MAX_PHOTOS = 6
+MAX_PHOTO_BYTES = 5 * 1024 * 1024
+FULL_MAX_EDGE = 1600
+THUMB_MAX_EDGE = 800
+LISTING_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+def _atomic_write_csv(path: Path, fieldnames: List[str], rows: List[Dict[str, Any]]) -> None:
+    """Write a CSV file atomically using a temporary file and os.replace."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(path.parent),
+        prefix=f".{path.stem}_",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, mode="w", newline="", encoding="utf-8") as f:
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for r in rows:
+                writer.writerow({k: r.get(k, "") for k in fieldnames})
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _read_csv_rows(path: Path) -> List[Dict[str, str]]:
+    if not path.exists():
+        return []
+    with open(path, mode="r", encoding="utf-8") as f:
+        return [dict(r) for r in csv.DictReader(f)]
+
+
+def _sanitize_listing_id(listing_id: str) -> str:
+    clean = re.sub(r"[^A-Za-z0-9_-]", "", str(listing_id or "").strip())
+    return clean
+
+
+def _generate_listing_id(existing_ids: set[str]) -> str:
+    for _ in range(100):
+        code = "".join(secrets.choice(LISTING_ID_ALPHABET) for _ in range(6))
+        candidate = f"LST-{code}"
+        if candidate not in existing_ids:
+            return candidate
+    raise RuntimeError("Could not generate a unique listing ID.")
+
+
+def _parse_int_field(value: Any, label: str) -> Tuple[Optional[int], Optional[str]]:
+    raw = str(value if value is not None else "").replace(",", "").strip()
+    if not raw:
+        return None, f"{label} is required."
+    try:
+        num = int(raw)
+    except ValueError:
+        return None, f"{label} must be a whole number."
+    return num, None
+
+
+def _extract_photo_name_and_bytes(item: Any, index: int) -> Tuple[str, bytes]:
+    if isinstance(item, dict):
+        name = str(item.get("name", f"upload_{index}"))
+        raw = item.get("data", b"")
+    elif isinstance(item, tuple) and len(item) == 2:
+        name = str(item[0])
+        raw = item[1]
+    else:
+        name = str(getattr(item, "name", f"upload_{index}"))
+        if hasattr(item, "getvalue"):
+            raw = item.getvalue()
+        elif hasattr(item, "read"):
+            raw = item.read()
+        else:
+            raw = b""
+    if isinstance(raw, bytearray):
+        raw = bytes(raw)
+    if not isinstance(raw, bytes):
+        raw = b""
+    return name, raw
+
+
+def _prepare_clean_image_variants(
+    photo_items: Iterable[Any],
+) -> Tuple[Optional[List[Dict[str, Any]]], Optional[str]]:
+    """
+    Validate 1-6 JPG/PNG photos (<= 5 MB each), verify real image payload, apply EXIF orientation,
+    strip all metadata, and return resized 1600px full + 800px thumbnail PNG/JPEG byte payloads.
+    """
+    items = list(photo_items or [])
+    if len(items) < MIN_PHOTOS:
+        return None, f"Please upload at least {MIN_PHOTOS} property photo."
+    if len(items) > MAX_PHOTOS:
+        return None, f"You can upload at most {MAX_PHOTOS} photos."
+
+    prepared: List[Dict[str, Any]] = []
+    for idx, item in enumerate(items, start=1):
+        orig_name, raw_bytes = _extract_photo_name_and_bytes(item, idx)
+        ext = Path(orig_name).suffix.lower()
+        if ext not in ALLOWED_EXTENSIONS:
+            return None, f"Photo {idx} must be a JPG or PNG image."
+        if len(raw_bytes) == 0:
+            return None, f"Photo {idx} is empty."
+        if len(raw_bytes) > MAX_PHOTO_BYTES:
+            return None, f"Photo {idx} exceeds the 5 MB size limit."
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as probe:
+                fmt = (probe.format or "").upper()
+                if fmt not in ALLOWED_PIL_FORMATS:
+                    return None, f"Photo {idx} is not a valid JPG or PNG image."
+                probe.verify()
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            return None, f"Photo {idx} could not be verified as a valid image."
+
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as src:
+                fmt = (src.format or "").upper()
+                oriented = ImageOps.exif_transpose(src)
+
+                if fmt == "PNG" and oriented.mode in ("RGBA", "LA", "P"):
+                    rgba = oriented.convert("RGBA")
+                    clean_base = Image.new("RGBA", rgba.size)
+                    clean_base.putdata(list(rgba.getdata()))
+                    out_ext = "png"
+                    pil_format = "PNG"
+                else:
+                    rgb = oriented.convert("RGB")
+                    clean_base = Image.new("RGB", rgb.size)
+                    clean_base.putdata(list(rgb.getdata()))
+                    out_ext = "jpg" if fmt == "JPEG" else "png"
+                    pil_format = "JPEG" if out_ext == "jpg" else "PNG"
+
+                full_img = clean_base.copy()
+                full_img.thumbnail((FULL_MAX_EDGE, FULL_MAX_EDGE), Image.Resampling.LANCZOS)
+                full_buf = io.BytesIO()
+                if pil_format == "JPEG":
+                    full_img.save(full_buf, format="JPEG", quality=82, optimize=True)
+                else:
+                    full_img.save(full_buf, format="PNG", optimize=True)
+
+                thumb_img = clean_base.copy()
+                thumb_img.thumbnail((THUMB_MAX_EDGE, THUMB_MAX_EDGE), Image.Resampling.LANCZOS)
+                thumb_buf = io.BytesIO()
+                if pil_format == "JPEG":
+                    thumb_img.save(thumb_buf, format="JPEG", quality=80, optimize=True)
+                else:
+                    thumb_img.save(thumb_buf, format="PNG", optimize=True)
+
+                prepared.append({
+                    "full_name": f"photo_{idx}.{out_ext}",
+                    "thumb_name": f"thumb_{idx}.{out_ext}",
+                    "full_bytes": full_buf.getvalue(),
+                    "thumb_bytes": thumb_buf.getvalue(),
+                    "sha256": hashlib.sha256(raw_bytes).hexdigest(),
+                })
+        except (UnidentifiedImageError, OSError, ValueError, Image.DecompressionBombError):
+            return None, f"Photo {idx} could not be processed safely."
+
+    return prepared, None
+
+
+def validate_listing_payload(
+    listing: str,
+    prop_type: str,
+    area: str,
+    price_pkr: Any,
+    size_sqft: Any,
+    bedrooms: Any,
+    bathrooms: Any,
+    owner_name: str,
+    owner_phone: str,
+) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """Validate non-photo owner listing fields and normalize values."""
+    clean_listing = str(listing or "").strip().lower()
+    if clean_listing not in ALLOWED_LISTINGS:
+        return None, "Listing type must be 'rent' or 'sale'."
+
+    clean_type = str(prop_type or "").strip().lower()
+    if clean_type not in ALLOWED_TYPES:
+        return None, "Property type must be 'flat', 'house', 'portion', or 'plot'."
+
+    clean_area = str(area or "").strip()
+    if len(clean_area) < 2:
+        return None, "Area is required."
+
+    price_val, err = _parse_int_field(price_pkr, "Price (PKR)")
+    if err or price_val is None or price_val <= 0:
+        return None, err or "Price (PKR) must be greater than 0."
+
+    size_val, err = _parse_int_field(size_sqft, "Size (sq ft)")
+    if err or size_val is None or size_val <= 0:
+        return None, err or "Size (sq ft) must be greater than 0."
+
+    bed_val, err = _parse_int_field(bedrooms, "Bedrooms")
+    if err or bed_val is None or bed_val < 0:
+        return None, err or "Bedrooms must be 0 or more."
+
+    bath_val, err = _parse_int_field(bathrooms, "Bathrooms")
+    if err or bath_val is None:
+        return None, err or "Bathrooms must be a whole number."
+    if clean_type == "plot":
+        if bath_val < 0:
+            return None, "Bathrooms must be 0 or more for a plot."
+    elif bath_val < 1:
+        return None, "Bathrooms must be at least 1 (0 is allowed only for plots)."
+
+    clean_owner = " ".join(str(owner_name or "").strip().split())
+    if len(clean_owner) < 2 or not any(ch.isalpha() for ch in clean_owner):
+        return None, "Owner name is required."
+
+    clean_phone = re.sub(r"\s+", " ", str(owner_phone or "").strip())
+    digits_only = re.sub(r"\D", "", clean_phone)
+    if len(digits_only) < 7 or len(digits_only) > 15:
+        return None, "A valid owner phone number (7-15 digits) is required."
+
+    return {
+        "listing": clean_listing,
+        "type": clean_type,
+        "area": clean_area,
+        "price_pkr": price_val,
+        "size_sqft": size_val,
+        "bedrooms": bed_val,
+        "bathrooms": bath_val,
+        "owner_name": clean_owner,
+        "owner_phone": clean_phone,
+    }, None
+
+
+def submit_listing(
+    listing: str,
+    prop_type: str,
+    area: str,
+    price_pkr: Any,
+    size_sqft: Any,
+    bedrooms: Any,
+    bathrooms: Any,
+    owner_name: str,
+    owner_phone: str,
+    photos: Iterable[Any],
+    submit_token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Validate and save a new pending property listing plus stripped/resized photos.
+    Owner name and phone are stored separately in listing_owners.csv.
+    Uses durable.run_once to prevent double submissions.
+    """
+    clean_fields, field_err = validate_listing_payload(
+        listing=listing,
+        prop_type=prop_type,
+        area=area,
+        price_pkr=price_pkr,
+        size_sqft=size_sqft,
+        bedrooms=bedrooms,
+        bathrooms=bathrooms,
+        owner_name=owner_name,
+        owner_phone=owner_phone,
+    )
+    if field_err or clean_fields is None:
+        return {"status": "error", "message": field_err or "Invalid listing details."}
+
+    prepared_photos, photo_err = _prepare_clean_image_variants(photos)
+    if photo_err or not prepared_photos:
+        return {"status": "error", "message": photo_err or "Invalid photos."}
+
+    if submit_token and str(submit_token).strip():
+        once_key = f"listing_submit:{str(submit_token).strip()}"
+    else:
+        fp_src = "|".join([
+            clean_fields["listing"],
+            clean_fields["type"],
+            clean_fields["area"].lower(),
+            str(clean_fields["price_pkr"]),
+            str(clean_fields["size_sqft"]),
+            str(clean_fields["bedrooms"]),
+            str(clean_fields["bathrooms"]),
+            clean_fields["owner_name"].lower(),
+            clean_fields["owner_phone"],
+            ",".join(p["sha256"] for p in prepared_photos),
+        ])
+        once_key = f"listing_submit:{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()}"
+
+    def _do_submit() -> Dict[str, Any]:
+        pending_rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+        owner_rows = _read_csv_rows(LISTING_OWNERS_CSV)
+        existing_ids = {
+            str(r.get("listing_id", "")).strip()
+            for r in pending_rows
+            if str(r.get("listing_id", "")).strip()
+        }
+        listing_id = _generate_listing_id(existing_ids)
+
+        target_dir = UPLOADS_DIR / listing_id
+        target_dir.mkdir(parents=True, exist_ok=True)
+        saved_names: List[str] = []
+        for p in prepared_photos:
+            (target_dir / p["full_name"]).write_bytes(p["full_bytes"])
+            (target_dir / p["thumb_name"]).write_bytes(p["thumb_bytes"])
+            saved_names.append(p["full_name"])
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        pending_row = {
+            "listing_id": listing_id,
+            "listing": clean_fields["listing"],
+            "type": clean_fields["type"],
+            "area": clean_fields["area"],
+            "price_pkr": str(clean_fields["price_pkr"]),
+            "size_sqft": str(clean_fields["size_sqft"]),
+            "bedrooms": str(clean_fields["bedrooms"]),
+            "bathrooms": str(clean_fields["bathrooms"]),
+            "photo_files": ";".join(saved_names),
+            "status": "pending",
+            "created_at": now_str,
+            "reviewed_at": "",
+            "approved_property_id": "",
+        }
+        owner_row = {
+            "listing_id": listing_id,
+            "owner_name": clean_fields["owner_name"],
+            "owner_phone": clean_fields["owner_phone"],
+        }
+
+        pending_rows.append(pending_row)
+        owner_rows.append(owner_row)
+        _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, pending_rows)
+        _atomic_write_csv(LISTING_OWNERS_CSV, OWNER_FIELDNAMES, owner_rows)
+
+        return {
+            "status": "success",
+            "listing_id": listing_id,
+            "photo_count": len(saved_names),
+            "message": f"Listing {listing_id} submitted for review.",
+        }
+
+    return durable.run_once(once_key, _do_submit, ttl_seconds=600)
+
+
+def load_pending_listings(
+    status: Optional[str] = None,
+    include_owner: bool = False,
+) -> List[Dict[str, Any]]:
+    """
+    Read pending_listings.csv. Owner PII from listing_owners.csv is joined ONLY when
+    include_owner=True (intended strictly for the Super Admin review panel).
+    """
+    rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+    owners_by_id: Dict[str, Dict[str, str]] = {}
+    if include_owner:
+        for o in _read_csv_rows(LISTING_OWNERS_CSV):
+            lid = str(o.get("listing_id", "")).strip()
+            if lid:
+                owners_by_id[lid] = o
+
+    want_status = str(status or "").strip().lower()
+    result: List[Dict[str, Any]] = []
+    for r in rows:
+        row_status = str(r.get("status", "")).strip().lower()
+        if want_status and row_status != want_status:
+            continue
+        item: Dict[str, Any] = dict(r)
+        lid = str(r.get("listing_id", "")).strip()
+        if include_owner:
+            owner = owners_by_id.get(lid, {})
+            item["owner_name"] = owner.get("owner_name", "")
+            item["owner_phone"] = owner.get("owner_phone", "")
+        result.append(item)
+    return result
+
+
+def _next_property_id(properties: List[Dict[str, Any]]) -> str:
+    numeric_ids = [
+        int(str(p.get("property_id", "")).strip())
+        for p in properties
+        if str(p.get("property_id", "")).strip().isdigit()
+    ]
+    existing_all = {str(p.get("property_id", "")).strip() for p in properties}
+    candidate = max(numeric_ids, default=100) + 1
+    while str(candidate) in existing_all:
+        candidate += 1
+    return str(candidate)
+
+
+def approve_listing(listing_id: str) -> Dict[str, Any]:
+    """
+    Approve a pending listing and append it to properties.csv with a unique property_id.
+    Owner contact info is never copied to properties.csv. Protected by durable.run_once.
+    """
+    clean_id = _sanitize_listing_id(listing_id)
+    if not clean_id:
+        return {"status": "error", "message": "Invalid listing ID."}
+
+    def _do_approve() -> Dict[str, Any]:
+        rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+        target = None
+        for r in rows:
+            if str(r.get("listing_id", "")).strip() == clean_id:
+                target = r
+                break
+        if target is None:
+            return {"status": "error", "message": f"Listing '{clean_id}' not found."}
+        if str(target.get("status", "")).strip().lower() != "pending":
+            return {"status": "error", "message": f"Listing '{clean_id}' is already {target.get('status')}."}
+
+        props = agent.load_properties()
+        new_pid = _next_property_id(props)
+        props.append({
+            "property_id": new_pid,
+            "area": str(target.get("area", "")).strip(),
+            "type": str(target.get("type", "")).strip().lower(),
+            "listing": str(target.get("listing", "")).strip().lower(),
+            "bedrooms": int(target["bedrooms"]) if str(target.get("bedrooms", "")).strip().isdigit() else target.get("bedrooms", 0),
+            "price_pkr": int(target["price_pkr"]) if str(target.get("price_pkr", "")).strip().isdigit() else target.get("price_pkr", 0),
+            "status": "available",
+            "listing_url": "",
+            "size_sqft": int(target["size_sqft"]) if str(target.get("size_sqft", "")).strip().isdigit() else target.get("size_sqft", ""),
+            "bathrooms": int(target["bathrooms"]) if str(target.get("bathrooms", "")).strip().isdigit() else target.get("bathrooms", ""),
+            "listing_id": clean_id,
+        })
+        agent.save_properties(props)
+
+        target["status"] = "approved"
+        target["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        target["approved_property_id"] = new_pid
+        _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, rows)
+
+        return {
+            "status": "success",
+            "listing_id": clean_id,
+            "property_id": new_pid,
+            "message": f"Listing {clean_id} approved as Property {new_pid}.",
+        }
+
+    return durable.run_once(f"listing_approve:{clean_id}", _do_approve, ttl_seconds=86400)
+
+
+def reject_listing(listing_id: str) -> Dict[str, Any]:
+    """
+    Reject a pending listing without adding it to properties.csv.
+    Protected by durable.run_once against double clicks.
+    """
+    clean_id = _sanitize_listing_id(listing_id)
+    if not clean_id:
+        return {"status": "error", "message": "Invalid listing ID."}
+
+    def _do_reject() -> Dict[str, Any]:
+        rows = _read_csv_rows(PENDING_LISTINGS_CSV)
+        target = None
+        for r in rows:
+            if str(r.get("listing_id", "")).strip() == clean_id:
+                target = r
+                break
+        if target is None:
+            return {"status": "error", "message": f"Listing '{clean_id}' not found."}
+        if str(target.get("status", "")).strip().lower() != "pending":
+            return {"status": "error", "message": f"Listing '{clean_id}' is already {target.get('status')}."}
+
+        target["status"] = "rejected"
+        target["reviewed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        _atomic_write_csv(PENDING_LISTINGS_CSV, PENDING_FIELDNAMES, rows)
+
+        return {
+            "status": "success",
+            "listing_id": clean_id,
+            "message": f"Listing {clean_id} rejected.",
+        }
+
+    return durable.run_once(f"listing_reject:{clean_id}", _do_reject, ttl_seconds=86400)
+
+
+def _ordered_photo_names(listing_id: str) -> List[str]:
+    clean_id = _sanitize_listing_id(listing_id)
+    if not clean_id:
+        return []
+    for r in _read_csv_rows(PENDING_LISTINGS_CSV):
+        if str(r.get("listing_id", "")).strip() == clean_id:
+            raw = str(r.get("photo_files", "") or "")
+            names = [Path(x.strip()).name for x in raw.split(";") if x.strip()]
+            if names:
+                return names
+    folder = UPLOADS_DIR / clean_id
+    if not folder.is_dir():
+        return []
+    return sorted(
+        p.name for p in folder.iterdir()
+        if p.is_file() and p.name.startswith("photo_") and p.suffix.lower() in ALLOWED_EXTENSIONS
+    )
+
+
+def get_listing_card_thumb(listing_id: str) -> Optional[str]:
+    """Return path to the 800px card thumbnail if it exists on disk, else None."""
+    clean_id = _sanitize_listing_id(listing_id)
+    if not clean_id:
+        return None
+    folder = UPLOADS_DIR / clean_id
+    if not folder.is_dir():
+        return None
+
+    for full_name in _ordered_photo_names(clean_id):
+        safe_name = Path(full_name).name
+        thumb_name = (
+            f"thumb_{safe_name[len('photo_'):]}"
+            if safe_name.startswith("photo_")
+            else f"thumb_{safe_name}"
+        )
+        thumb_path = folder / thumb_name
+        if thumb_path.is_file():
+            return str(thumb_path)
+        full_path = folder / safe_name
+        if full_path.is_file():
+            return str(full_path)
+
+    for p in sorted(folder.iterdir()):
+        if p.is_file() and p.name.startswith("thumb_") and p.suffix.lower() in ALLOWED_EXTENSIONS:
+            return str(p)
+    return None
+
+
+def get_listing_gallery_photos(listing_id: str) -> List[str]:
+    """Return paths to existing full-resolution gallery photos for a listing (missing-safe)."""
+    clean_id = _sanitize_listing_id(listing_id)
+    if not clean_id:
+        return []
+    folder = UPLOADS_DIR / clean_id
+    if not folder.is_dir():
+        return []
+
+    paths: List[str] = []
+    for name in _ordered_photo_names(clean_id):
+        candidate = folder / Path(name).name
+        if candidate.is_file():
+            paths.append(str(candidate))
+    return paths

@@ -74,7 +74,12 @@ def format_viewing_time(dt: datetime) -> str:
 
 def make_property_name(prop: Dict[str, Any]) -> str:
     """Readable property name built from properties.csv, e.g. 'DHA Phase 6 - 2 Bed Flat (Rent)'."""
-    return f"{prop['area']} - {prop['bedrooms']} Bed {str(prop['type']).title()} ({str(prop['listing']).title()})"
+    ptype = str(prop.get("type", "")).strip()
+    listing = str(prop.get("listing", "")).strip().title()
+    bedrooms = prop.get("bedrooms", 0)
+    if ptype.lower() == "plot" and str(bedrooms).strip() in ("0", ""):
+        return f"{prop['area']} - Plot ({listing})"
+    return f"{prop['area']} - {bedrooms} Bed {ptype.title()} ({listing})"
 
 
 def validate_viewing_time(viewing_time: str) -> Tuple[Optional[datetime], Optional[str]]:
@@ -112,8 +117,9 @@ def validate_viewing_time(viewing_time: str) -> Tuple[Optional[datetime], Option
 def load_properties() -> List[Dict[str, Any]]:
     """
     Read all rows from properties.csv into a list of dictionaries.
-    Parses bedrooms and price_pkr to integers for accurate comparisons.
-    Loads listing_url (defaults to empty string if missing).
+    Parses bedrooms, price_pkr, and optional size_sqft/bathrooms to integers when numeric.
+    Preserves backward compatibility when optional columns (listing_url, size_sqft,
+    bathrooms, listing_id) are absent.
     """
     if not PROPERTIES_CSV.exists():
         raise FileNotFoundError(f"properties.csv not found at {PROPERTIES_CSV}")
@@ -122,28 +128,54 @@ def load_properties() -> List[Dict[str, Any]]:
     with open(PROPERTIES_CSV, mode="r", encoding="utf-8") as f:
         reader = csv.DictReader(f)
         for row in reader:
-            bedrooms_raw = row["bedrooms"].strip()
-            price_raw = row["price_pkr"].strip()
-            listing_url_raw = row.get("listing_url", "")
-            properties.append({
-                "property_id": str(row["property_id"]).strip(),
-                "area": row["area"].strip(),
-                "type": row["type"].strip().lower(),
-                "listing": row["listing"].strip().lower(),
+            bedrooms_raw = str(row.get("bedrooms", "") or "").strip()
+            price_raw = str(row.get("price_pkr", "") or "").strip()
+            listing_url_raw = str(row.get("listing_url", "") or "").strip()
+            size_raw = str(row.get("size_sqft", "") or "").strip()
+            bath_raw = str(row.get("bathrooms", "") or "").strip()
+            listing_id_raw = str(row.get("listing_id", "") or "").strip()
+
+            prop: Dict[str, Any] = {
+                "property_id": str(row.get("property_id", "") or "").strip(),
+                "area": str(row.get("area", "") or "").strip(),
+                "type": str(row.get("type", "") or "").strip().lower(),
+                "listing": str(row.get("listing", "") or "").strip().lower(),
                 "bedrooms": int(bedrooms_raw) if bedrooms_raw.isdigit() else bedrooms_raw,
                 "price_pkr": int(price_raw) if price_raw.isdigit() else price_raw,
-                "status": row["status"].strip().lower(),
-                "listing_url": listing_url_raw.strip() if listing_url_raw else "",
-            })
+                "status": str(row.get("status", "") or "").strip().lower(),
+                "listing_url": listing_url_raw,
+            }
+            if size_raw:
+                prop["size_sqft"] = int(size_raw) if size_raw.isdigit() else size_raw
+            else:
+                prop["size_sqft"] = ""
+            if bath_raw:
+                prop["bathrooms"] = int(bath_raw) if bath_raw.isdigit() else bath_raw
+            else:
+                prop["bathrooms"] = ""
+            prop["listing_id"] = listing_id_raw
+            properties.append(prop)
     return properties
 
 
 def save_properties(properties: List[Dict[str, Any]]) -> None:
     """
     Write the complete list of property dictionaries back to properties.csv.
-    Preserves all columns including listing_url.
+    Preserves all columns including listing_url, size_sqft, bathrooms, and listing_id.
     """
-    fieldnames = ["property_id", "area", "type", "listing", "bedrooms", "price_pkr", "status", "listing_url"]
+    fieldnames = [
+        "property_id",
+        "area",
+        "type",
+        "listing",
+        "bedrooms",
+        "price_pkr",
+        "status",
+        "listing_url",
+        "size_sqft",
+        "bathrooms",
+        "listing_id",
+    ]
     with open(PROPERTIES_CSV, mode="w", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=fieldnames)
         writer.writeheader()
@@ -157,6 +189,9 @@ def save_properties(properties: List[Dict[str, Any]]) -> None:
                 "price_pkr": prop["price_pkr"],
                 "status": prop["status"],
                 "listing_url": prop.get("listing_url", ""),
+                "size_sqft": prop.get("size_sqft", ""),
+                "bathrooms": prop.get("bathrooms", ""),
+                "listing_id": prop.get("listing_id", ""),
             })
 
 

@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), plus Part D (Super Admin Panel cleanup: removed unused middle charts and bottom summary cards)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), plus Property Listing Part 1 (`listings.py`, Pillow image pipeline, `test_listings.py`)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -18,6 +18,7 @@
 - `admin.py` — Streamlit Agent & Super Admin Console (served on `:8501/admin` via `pages/admin.py`): Owner Super Admin panel (`Owner (Super Admin)`) + per-agent password login, area-scoped `Upcoming bookings`, `Conversations`, `Follow-ups`, `Slots`, `Weekly schedule`, `My properties`, and `Notifications`.
 - `pages/admin.py` — Single-URL `/admin` wrapper (sets `TZ="Asia/Karachi"` and runs `admin.py` via `runpy.run_path`).
 - `agent.py` — Core deterministic business logic & CSV data layer (properties, slots, bookings, cancellations, reschedules, `dry_run` pre-checks).
+- `listings.py` — Owner property submission queue (`listings_data/pending_listings.csv`), isolated owner PII store (`listings_data/listing_owners.csv`), Pillow EXIF-stripping + 1600px/800px image pipeline (`uploads/<listing_id>/`), and `durable.run_once` submit/approve/reject workflows.
 - `brain.py` — Gemini function declarations, system prompt + 14-day calendar builder, retry/backoff (`call_gemini_with_retry`), reply cleaner, and CLI chat runner (`run_chat`).
 - `desk_server.py` — FastMCP server exposing 7 customer tools (`--http` Streamable HTTP with Bearer auth, `--stdio` in-app mode) and 2 staff-only tools (`--role staff --admin-key`).
 - `desk_client.py` — Interactive/demo MCP client for probing HTTP customer door and stdio staff door.
@@ -53,6 +54,7 @@
 - `test_chat_areas.py` — Offline tests for area-scoped chat visibility in `admin.py`.
 - `test_schedule_sync.py` — Offline tests for `ensure_slots()` schedule synchronization.
 - `test_super_admin.py` — Offline tests for active-agent filtering, `add_agent`/`update_agent` validation, safe deactivation/reassignment, and hidden deactivated slots.
+- `test_listings.py` — Offline tests for owner property submission, EXIF-stripping/resize, validation, `durable.run_once` idempotency, PII isolation, approval/rejection, and missing-photo safe fallback.
 - `test_desk_server.py` — Live HTTP + stdio MCP server integration tests.
 - `test_rag.py`, `test_rag_hybrid.py` — Offline tests for keyword & hybrid FAQ search.
 - `test_retry.py` — Offline tests for `call_gemini_with_retry`.
@@ -137,6 +139,10 @@
 - `rag.py`: `_tokens`, `load_chunks`, `keyword_search`, `fence_untrusted`, `search_faq`. Reads `property_docs/*.md`.
 - `rag_hybrid.py`: `_gemini_embed`, `_normalize`, `_dot`, `_key`, `_embed_text`, `_hash`, `_load_index`, `build_index`, `vector_scores`, `_rrf`, `hybrid_search`, `search_faq`. Reads `property_docs/*.md`, reads/writes `property_docs/.embeddings.json`.
 
+### `listings.py`
+- Validation & image processing: `validate_listing_payload` (`0` bathrooms allowed only for `plot`), `_prepare_clean_image_variants` (JPG/PNG `<= 5 MB`, `Image.verify()`, `exif_transpose`, EXIF strip, `1600px` full + `800px` thumb under `uploads/<listing_id>/`).
+- Workflow & storage (`durable.run_once`): `submit_listing`, `load_pending_listings(status, include_owner)` (joins `listing_owners.csv` ONLY when `include_owner=True`), `approve_listing` (allocates unique `property_id` into `properties.csv` via `agent.save_properties`), `reject_listing`, `get_listing_card_thumb`, `get_listing_gallery_photos`.
+
 ### `followups.py` & `followup_worker.py`
 - `followups.py`: time/quiet helpers (`get_timezone`, `now_karachi`, `parse_timestamp`, `format_timestamp`, `get_followup_after_hours`, `_parse_hhmm`, `in_quiet_window`, `next_quiet_end`), area/sanitization (`covers_area`, `parse_areas_field`, `sanitize_followup_text`), atomic CSV queue (`_read_queue_unlocked`, `_write_queue_unlocked`, `_append_log_unlocked`, `load_followups`, `generate_followup_id`, `enqueue_draft`, `load_visible_followups`, `approve_followup`, `reject_followup`, `transition_approved_item`), eligibility & recheck (`_load_properties_by_id`, `_load_agent_areas_list`, `extract_shown_property_ids`, `_chat_has_booking`, `customer_has_future_booking`, `is_opt_out_text`, `chat_has_opt_out`, `contact_has_opted_out`, `forget_contact_followups`, `mark_slack_opt_out`, `record_send_failure`, `chat_has_guard_or_ai_error`, `_assistant_showed_options_or_asked`, `_customer_replied_after_draft`, `evaluate_chat_eligibility`, `recheck_before_send`, `get_chat_by_id`). Reads/writes `followups.csv`, `followup_log.csv`.
 - `followup_worker.py`: `_format_property_facts`, `_format_chat_data`, `generate_draft_with_gemini`, `send_slack_dm`, `run_draft_pass`, `run_send_pass`, `run_once`, `main`.
@@ -149,7 +155,9 @@
 ## 3. CSV & JSON Data Schemas (No Real Customer Data)
 
 ### CSV Files
-- `properties.csv`: `property_id, area, type, listing, bedrooms, price_pkr, status, listing_url`
+- `properties.csv`: `property_id, area, type, listing, bedrooms, price_pkr, status, listing_url[, size_sqft, bathrooms, listing_id]` (optional trailing columns for approved owner listings)
+- `listings_data/pending_listings.csv` (gitignored): `listing_id, listing, type, area, price_pkr, size_sqft, bedrooms, bathrooms, photo_files, status, created_at, reviewed_at, approved_property_id`
+- `listings_data/listing_owners.csv` (gitignored, Super Admin only): `listing_id, owner_name, owner_phone`
 - `agents.csv`: `agent_name, areas, Mon, Tue, Wed, Thu, Fri, Sat, Sun[, active]` (`active` defaults to `"true"` when omitted)
 - `agent_slots.csv`: `agent_name, date, day, time, status, customer_name, property_id, listing`
 - `viewings.csv`: `customer_name, property_id, property_name, viewing_time, booked_at, agent_name, status, booking_id`
@@ -222,7 +230,7 @@
   - Slack Bot: `uv run python slack_bot.py`
   - Follow-up Worker: `uv run python followup_worker.py` (or `--once`)
 - **Local Docker (3 synced services):** `docker compose up --build` (`desk-mcp`, `desk-web` with `/admin`, `desk-slack`) and `docker compose down`.
-- **Offline Tests:** `uv run python test_super_admin.py`, `test_deploy_ready.py`, `test_ux_confirm_resume.py`, `test_durable.py`, `test_memory.py`, `test_followups.py`, `test_chat_areas.py`, `test_schedule_sync.py`, `test_rag.py`, `test_rag_hybrid.py`, `test_retry.py`, `guard_lab.py --all`, `test_desk_server.py`.
+- **Offline Tests:** `uv run python test_listings.py`, `test_super_admin.py`, `test_deploy_ready.py`, `test_ux_confirm_resume.py`, `test_durable.py`, `test_memory.py`, `test_followups.py`, `test_chat_areas.py`, `test_schedule_sync.py`, `test_rag.py`, `test_rag_hybrid.py`, `test_retry.py`, `guard_lab.py --all`, `test_desk_server.py`.
 - **Deploy:**
   - **Streamlit Community Cloud:** Main file `app.py`, `/admin` via `pages/admin.py`, in-app `desk_server.py --stdio`.
   - **AWS EC2 + CI/CD:** `.github/workflows/ci-cd.yml` runs offline tests on `dev`/`main` and deploys to EC2 over SSH on `main`.

@@ -12,6 +12,8 @@ services:
       - "8765:8765"
     volumes:
       - .:/app
+      - ./listings_data:/app/listings_data
+      - ./uploads:/app/uploads
     restart: unless-stopped
 
   desk-web:
@@ -24,18 +26,8 @@ services:
       - "8501:8501"
     volumes:
       - .:/app
-    restart: unless-stopped
-
-  desk-admin:
-    build: .
-    container_name: desk-admin
-    command: streamlit run admin.py --server.port 8502 --server.address 0.0.0.0
-    env_file:
-      - .env
-    ports:
-      - "8502:8502"
-    volumes:
-      - .:/app
+      - ./listings_data:/app/listings_data
+      - ./uploads:/app/uploads
     restart: unless-stopped
 
   desk-slack:
@@ -50,4 +42,6 @@ services:
       - desk-mcp
     volumes:
       - .:/app
+      - ./listings_data:/app/listings_data
+      - ./uploads:/app/uploads
     restart: unless-stopped
