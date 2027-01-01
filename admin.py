@@ -346,63 +346,194 @@ st.markdown(
         .hero-right { justify-content: flex-start; }
     }
 
-    /* ---------- Floating Staff AI Assistant Widget ---------- */
-    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker),
-    [data-testid="stElementContainer"]:has(.pt-staff-panel-marker) {
-        height: 0 !important;
-        min-height: 0 !important;
-        margin: 0 !important;
-        padding: 0 !important;
-        overflow: hidden !important;
-    }
-    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] {
+    /* ---------- Floating Staff AI Assistant Widget (st.container key classes) ---------- */
+    .st-key-staff_ai_fab {
         position: fixed !important;
         bottom: 20px !important;
         right: 20px !important;
-        width: auto !important;
-        z-index: 1000 !important;
+        width: 60px !important;
+        height: 60px !important;
+        min-width: 60px !important;
+        max-width: 60px !important;
+        padding: 0 !important;
         margin: 0 !important;
+        z-index: 1002 !important;
+        gap: 0 !important;
     }
-    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] button {
-        border-radius: 999px !important;
-        padding: 10px 18px !important;
+    .st-key-staff_ai_fab button {
+        width: 60px !important;
+        height: 60px !important;
+        min-height: 60px !important;
+        padding: 0 !important;
+        border-radius: 50% !important;
         background: #0F2A4A !important;
-        border: 1.5px solid #B08D57 !important;
-        color: #F7F4EE !important;
-        box-shadow: 0 8px 24px rgba(15, 42, 74, 0.24) !important;
-        font-weight: 600 !important;
+        border: 2px solid #B08D57 !important;
+        box-shadow: 0 8px 24px rgba(15, 42, 74, 0.28) !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+        line-height: 1 !important;
     }
-    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] button:hover {
+    .st-key-staff_ai_fab button:hover {
         background: #173B66 !important;
         border-color: #D8B982 !important;
+        transform: translateY(-1px);
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-staff-panel-marker) {
+    .st-key-staff_ai_fab button,
+    .st-key-staff_ai_fab button[data-testid="stBaseButton-secondary"],
+    .st-key-staff_ai_fab button *,
+    .st-key-staff_ai_fab button[data-testid="stBaseButton-secondary"] *,
+    .st-key-staff_ai_fab button p,
+    .st-key-staff_ai_fab button span {
+        color: #FFFFFF !important;
+        font-size: 1.35rem !important;
+        font-weight: 700 !important;
+        margin: 0 !important;
+    }
+    .st-key-staff_ai_panel {
         position: fixed !important;
-        bottom: 18px !important;
-        right: 18px !important;
-        width: min(420px, calc(100vw - 24px)) !important;
-        max-height: 82vh !important;
+        bottom: 90px !important;
+        right: 20px !important;
+        width: min(380px, calc(100vw - 24px)) !important;
+        height: min(560px, calc(100vh - 120px)) !important;
+        max-width: calc(100vw - 24px) !important;
+        max-height: calc(100vh - 120px) !important;
         z-index: 1001 !important;
         background: #FFFFFF !important;
-        border: 1.5px solid #B08D57 !important;
-        border-radius: 14px !important;
-        box-shadow: 0 14px 40px rgba(15, 42, 74, 0.24) !important;
-        padding: 10px 12px 12px 12px !important;
-        overflow-y: auto !important;
+        border: 1px solid #E3E7ED !important;
+        border-radius: 16px !important;
+        box-shadow: 0 16px 42px rgba(15, 42, 74, 0.24) !important;
+        padding: 0 !important;
+        gap: 0 !important;
+        overflow: hidden !important;
+        display: flex !important;
+        flex-direction: column !important;
     }
-    .pt-staff-head {
-        display: flex;
-        align-items: center;
-        gap: 10px;
-        background: #0F2A4A;
-        color: #F7F4EE;
-        border-radius: 10px;
-        padding: 8px 12px;
-        border-bottom: 2px solid #B08D57;
+    [data-testid="stLayoutWrapper"]:has(> .st-key-staff_ai_header),
+    .st-key-staff_ai_header {
+        flex: 0 0 auto !important;
+        background: #0F2A4A !important;
+        border-bottom: 2px solid #B08D57 !important;
+        padding: 8px 12px !important;
+        margin: 0 !important;
+        gap: 0 !important;
+    }
+    .st-key-staff_ai_header [data-testid="stHorizontalBlock"] {
+        align-items: center !important;
+        gap: 6px !important;
+    }
+    .st-key-staff_ai_header button {
+        background: rgba(255, 255, 255, 0.10) !important;
+        border: 1px solid rgba(255, 255, 255, 0.22) !important;
+        border-radius: 8px !important;
+        min-height: 28px !important;
+        height: 28px !important;
+        padding: 0 6px !important;
+        box-shadow: none !important;
+    }
+    .st-key-staff_ai_header button:hover {
+        background: rgba(176, 141, 87, 0.32) !important;
+        border-color: #B08D57 !important;
+    }
+    .st-key-staff_ai_header button,
+    .st-key-staff_ai_header button[data-testid="stBaseButton-secondary"],
+    .st-key-staff_ai_header button *,
+    .st-key-staff_ai_header button[data-testid="stBaseButton-secondary"] *,
+    .st-key-staff_ai_header button p,
+    .st-key-staff_ai_header button span {
+        color: #FFFFFF !important;
+        font-size: 0.92rem !important;
+        font-weight: 700 !important;
+        margin: 0 !important;
+    }
+    [data-testid="stLayoutWrapper"]:has(> .st-key-staff_ai_msgs) {
+        flex: 1 1 auto !important;
+        min-height: 0 !important;
+        display: flex !important;
+        flex-direction: column !important;
+        overflow: hidden !important;
+    }
+    .st-key-staff_ai_msgs {
+        flex: 1 1 auto !important;
+        min-height: 0 !important;
+        overflow-y: auto !important;
+        overflow-x: hidden !important;
+        padding: 10px 12px !important;
+        background: #FFFFFF !important;
+        gap: 6px !important;
+    }
+    .st-key-staff_ai_chips {
+        display: flex !important;
+        flex-direction: column !important;
+        align-items: flex-end !important;
+        gap: 6px !important;
+        margin-top: 4px !important;
+        width: 100% !important;
+    }
+    .st-key-staff_ai_chips [data-testid="stElementContainer"],
+    .st-key-staff_ai_chips .stButton {
+        width: auto !important;
+        max-width: 100% !important;
+        display: flex !important;
+        justify-content: flex-end !important;
+    }
+    .st-key-staff_ai_chips button[data-testid="stBaseButton-secondary"] {
+        width: auto !important;
+        max-width: 100% !important;
+        min-height: 30px !important;
+        height: auto !important;
+        padding: 5px 12px !important;
+        border-radius: 999px !important;
+        background: #FFFFFF !important;
+        border: 1px solid #E3E7ED !important;
+        box-shadow: 0 1px 3px rgba(15, 42, 74, 0.05) !important;
+        white-space: normal !important;
+        text-align: right !important;
+    }
+    .st-key-staff_ai_chips button[data-testid="stBaseButton-secondary"]:hover {
+        border-color: #B08D57 !important;
+        background: #FAF8F4 !important;
+    }
+    .st-key-staff_ai_chips button[data-testid="stBaseButton-secondary"],
+    .st-key-staff_ai_chips button[data-testid="stBaseButton-secondary"] *,
+    .st-key-staff_ai_chips button[data-testid="stBaseButton-secondary"] p,
+    .st-key-staff_ai_chips button[data-testid="stBaseButton-secondary"] span {
+        color: #0F2A4A !important;
+        font-size: 0.78rem !important;
+        font-weight: 500 !important;
+        line-height: 1.3 !important;
+        margin: 0 !important;
+    }
+    [data-testid="stLayoutWrapper"]:has(> .st-key-staff_ai_input_bar),
+    .st-key-staff_ai_input_bar {
+        flex: 0 0 auto !important;
+        background: #FFFFFF !important;
+        border-top: 1px solid #E3E7ED !important;
+        padding: 8px 10px !important;
+        margin: 0 !important;
+        gap: 0 !important;
+    }
+    .st-key-staff_ai_input_bar [data-testid="stForm"] {
+        border: 1px solid #E3E7ED !important;
+        border-radius: 12px !important;
+        padding: 3px 6px !important;
+        background: #FAFBFD !important;
+    }
+    .st-key-staff_ai_input_bar button[data-testid="stBaseButton-primaryFormSubmit"] {
+        min-height: 34px !important;
+        height: 34px !important;
+        border-radius: 9px !important;
+        padding: 0 10px !important;
+        background: #0F2A4A !important;
+        border: 1px solid #0F2A4A !important;
+    }
+    .st-key-staff_ai_input_bar button[data-testid="stBaseButton-primaryFormSubmit"] * {
+        color: #FFFFFF !important;
+        font-size: 0.95rem !important;
     }
     .pt-staff-head-logo {
-        width: 30px;
-        height: 30px;
+        width: 28px;
+        height: 28px;
         border-radius: 7px;
         background: #FFFFFF;
         padding: 3px;
@@ -411,46 +542,86 @@ st.markdown(
     }
     .pt-staff-head-title {
         font-family: 'Cormorant Garamond', Georgia, serif;
-        font-size: 1.15rem;
+        font-size: 1.08rem;
         font-weight: 700;
         color: #FFFFFF;
-        line-height: 1.15;
+        line-height: 1.1;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
     }
     .pt-staff-head-sub {
-        font-size: 0.72rem;
+        font-size: 0.69rem;
         color: #D8B982;
+        line-height: 1.15;
     }
     .pt-staff-msg-user {
         background: #0F2A4A;
-        color: #F7F4EE;
+        color: #FFFFFF;
         border-radius: 12px 12px 3px 12px;
-        padding: 8px 11px;
-        margin: 0 0 8px 26px;
-        font-size: 0.85rem;
-        line-height: 1.4;
+        padding: 7px 10px;
+        margin: 0 0 6px 28px;
+        font-size: 0.82rem;
+        line-height: 1.38;
         overflow-wrap: anywhere;
+    }
+    .pt-staff-msg-user * {
+        color: #FFFFFF !important;
     }
     .pt-staff-msg-ai {
         background: #F7F4EE;
         color: #1B2430;
         border: 1px solid #E3E7ED;
         border-radius: 12px 12px 12px 3px;
-        padding: 8px 11px;
-        margin: 0 26px 8px 0;
-        font-size: 0.85rem;
-        line-height: 1.42;
+        padding: 7px 10px;
+        margin: 0 28px 6px 0;
+        font-size: 0.82rem;
+        line-height: 1.4;
         overflow-wrap: anywhere;
     }
+    .pt-staff-greet-head {
+        display: flex;
+        align-items: center;
+        gap: 7px;
+        margin-bottom: 4px;
+        font-weight: 700;
+        color: #0F2A4A;
+        font-size: 0.78rem;
+    }
+    .pt-staff-greet-badge {
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        background: #FFFFFF;
+        border: 1px solid #E3E7ED;
+        padding: 2px;
+        object-fit: contain;
+        flex-shrink: 0;
+    }
+    .pt-staff-greet-badge-txt {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 20px;
+        height: 20px;
+        border-radius: 50%;
+        background: #0F2A4A;
+        color: #FFFFFF;
+        font-size: 0.62rem;
+        font-weight: 700;
+        flex-shrink: 0;
+    }
     @media (max-width: 640px) {
-        [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] {
-            bottom: 12px !important;
+        .st-key-staff_ai_fab {
             right: 12px !important;
+            bottom: 14px !important;
         }
-        [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-staff-panel-marker) {
-            bottom: 12px !important;
+        .st-key-staff_ai_panel {
             right: 12px !important;
+            bottom: 84px !important;
             width: calc(100vw - 24px) !important;
-            max-height: 84vh !important;
+            height: min(520px, calc(100vh - 104px)) !important;
+            max-height: calc(100vh - 104px) !important;
         }
     }
     </style>
@@ -2080,14 +2251,53 @@ def _open_staff_ai_widget() -> None:
     st.session_state["staff_ai_open"] = True
 
 
+def _toggle_staff_ai_widget() -> None:
+    st.session_state["staff_ai_open"] = not bool(st.session_state.get("staff_ai_open"))
+
+
 def _clear_staff_ai_chat() -> None:
     st.session_state["staff_ai_messages"] = []
     st.session_state["staff_ai_gemini_contents"] = []
 
 
+def _staff_ai_suggested_questions(role: str) -> List[str]:
+    """Return 3 strictly role-scoped quick question suggestions for the empty widget state."""
+    if role == "super_admin":
+        return [
+            "Show agency business counts",
+            "List pending owner listings",
+            "Show AI usage summary this month",
+        ]
+    return [
+        "Show my upcoming bookings",
+        "What free slots do I have tomorrow?",
+        "List available properties in my areas",
+    ]
+
+
+def _send_staff_ai_question(question_text: str, role: str, agent_name: str) -> None:
+    """Append a user prompt, execute read-only staff assistant turn, and rerun cleanly."""
+    q_clean = str(question_text or "").strip()
+    if not q_clean:
+        return
+    msgs = list(st.session_state.get("staff_ai_messages") or [])
+    msgs.append({"role": "user", "content": q_clean})
+    res = staff_assistant.run_staff_assistant_turn(
+        q_clean,
+        role=role,
+        agent_name=agent_name,
+        history_contents=st.session_state.get("staff_ai_gemini_contents") or [],
+    )
+    msgs.append({"role": "assistant", "content": res.get("reply", "")})
+    st.session_state["staff_ai_messages"] = msgs
+    st.session_state["staff_ai_gemini_contents"] = res.get("history_contents") or []
+    st.rerun()
+
+
 def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") -> None:
     """
-    Render floating bottom-right Read-Only Prime Time AI Assistant widget.
+    Render floating bottom-right Read-Only Prime Time AI Assistant widget using
+    Streamlit st.container(key=...) -> .st-key-... fixed positioning.
     Placed outside @st.fragment(run_every=CHAT_REFRESH_SECONDS) so 5s Conversations
     auto-refresh never closes the panel or clears typed input. Never rendered on login.
     """
@@ -2098,82 +2308,88 @@ def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") 
         st.session_state["staff_ai_gemini_contents"] = []
         st.session_state["staff_ai_open"] = False
 
-    if LOGO_URI:
+    is_open = bool(st.session_state.get("staff_ai_open"))
+    if not is_open and LOGO_URI:
         st.markdown(
             f"<style>"
-            f'[data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] button::before {{'
-            f'content: ""; display: inline-block; width: 20px; height: 20px; '
-            f'background: #FFFFFF url("{LOGO_URI}") center / contain no-repeat; '
-            f'border-radius: 5px; margin-right: 8px; vertical-align: middle;'
+            f".st-key-staff_ai_fab button::before {{"
+            f'content: ""; display: block; width: 34px; height: 34px; border-radius: 50%; '
+            f'background: #FFFFFF url("{LOGO_URI}") center / 24px 24px no-repeat;'
             f"}}"
             f"</style>",
             unsafe_allow_html=True,
         )
 
-    is_open = bool(st.session_state.get("staff_ai_open"))
-    if not is_open:
-        st.markdown('<div class="pt-staff-fab-marker"></div>', unsafe_allow_html=True)
+    if is_open:
+        quota = staff_assistant.get_staff_daily_usage(role, agent_name or "Super Admin")
+        with st.container(key="staff_ai_panel", border=True):
+            with st.container(key="staff_ai_header", border=False):
+                h_left, h_clear, h_close = st.columns([6.6, 1.1, 1.1], vertical_alignment="center")
+                with h_left:
+                    logo_tag = f'<img class="pt-staff-head-logo" src="{LOGO_URI}" alt="Prime Time">' if LOGO_URI else ""
+                    st.markdown(
+                        f'<div style="display:flex;align-items:center;gap:9px;min-width:0;">{logo_tag}'
+                        f'<div style="min-width:0;"><div class="pt-staff-head-title">Prime Time AI Assistant</div>'
+                        f'<div class="pt-staff-head-sub">Read-only &middot; '
+                        f'{quota["remaining"]}/{quota["limit"]} left</div></div></div>',
+                        unsafe_allow_html=True,
+                    )
+                with h_clear:
+                    st.button("↺", key="staff_ai_clear_btn", on_click=_clear_staff_ai_chat, help="Clear chat", use_container_width=True)
+                with h_close:
+                    st.button("×", key="staff_ai_close_btn", on_click=_close_staff_ai_widget, help="Close", use_container_width=True)
+
+            msgs = list(st.session_state.get("staff_ai_messages") or [])
+            with st.container(key="staff_ai_msgs", border=False):
+                if not msgs:
+                    greet_badge = (
+                        f'<img class="pt-staff-greet-badge" src="{LOGO_URI}" alt="PT">'
+                        if LOGO_URI
+                        else '<span class="pt-staff-greet-badge-txt">PT</span>'
+                    )
+                    st.markdown(
+                        '<div class="pt-staff-msg-ai">'
+                        f'<div class="pt-staff-greet-head">{greet_badge}<span>Prime Time AI Assistant</span></div>'
+                        f'<div>Hi {esc(display_name)}! I&#x27;m Prime Time AI Assistant. Ask a read-only question below.</div>'
+                        '</div>',
+                        unsafe_allow_html=True,
+                    )
+                    with st.container(key="staff_ai_chips", border=False):
+                        for idx, chip_q in enumerate(_staff_ai_suggested_questions(role)):
+                            if st.button(
+                                chip_q,
+                                key=f"staff_ai_chip_{role}_{idx}",
+                                type="secondary",
+                                use_container_width=False,
+                            ):
+                                _send_staff_ai_question(chip_q, role, agent_name)
+                for m in msgs:
+                    css_cls = "pt-staff-msg-user" if m.get("role") == "user" else "pt-staff-msg-ai"
+                    st.markdown(f'<div class="{css_cls}">{rich_text(m.get("content", ""))}</div>', unsafe_allow_html=True)
+
+            with st.container(key="staff_ai_input_bar", border=False):
+                with st.form("staff_ai_form", clear_on_submit=True):
+                    c_in, c_send = st.columns([4.4, 1.0], vertical_alignment="center")
+                    with c_in:
+                        user_q = st.text_input(
+                            "Message...",
+                            key="staff_ai_draft_input",
+                            label_visibility="collapsed",
+                            placeholder="Message...",
+                        )
+                    with c_send:
+                        sent_go = st.form_submit_button("➤", type="primary", use_container_width=True)
+
+            if sent_go and user_q.strip():
+                _send_staff_ai_question(user_q, role, agent_name)
+
+    with st.container(key="staff_ai_fab", border=False):
         st.button(
-            "Prime Time AI Assistant",
-            key="staff_ai_open_btn",
-            on_click=_open_staff_ai_widget,
+            "⌄" if is_open else "",
+            key="staff_ai_fab_btn",
+            on_click=_toggle_staff_ai_widget,
+            help="Minimize Prime Time AI Assistant" if is_open else "Prime Time AI Assistant",
         )
-        return
-
-    quota = staff_assistant.get_staff_daily_usage(role, agent_name or "Super Admin")
-    with st.container(border=True):
-        st.markdown('<div class="pt-staff-panel-marker"></div>', unsafe_allow_html=True)
-        h_left, h_clear, h_close = st.columns([6.4, 1.8, 1.2], vertical_alignment="center")
-        with h_left:
-            logo_tag = f'<img class="pt-staff-head-logo" src="{LOGO_URI}" alt="Prime Time">' if LOGO_URI else ""
-            st.markdown(
-                f'<div class="pt-staff-head">{logo_tag}'
-                f'<div><div class="pt-staff-head-title">Prime Time AI Assistant</div>'
-                f'<div class="pt-staff-head-sub">Read-Only &middot; {esc(display_name)} &middot; '
-                f'{quota["remaining"]}/{quota["limit"]} left today</div></div></div>',
-                unsafe_allow_html=True,
-            )
-        with h_clear:
-            st.button("Clear", key="staff_ai_clear_btn", on_click=_clear_staff_ai_chat, use_container_width=True)
-        with h_close:
-            st.button("×", key="staff_ai_close_btn", on_click=_close_staff_ai_widget, use_container_width=True)
-
-        msgs = list(st.session_state.get("staff_ai_messages") or [])
-        with st.container(height=290, border=False):
-            if not msgs:
-                st.caption(
-                    "Ask about upcoming bookings, properties, free slots, or customers"
-                    + (" (Super Admin: also agents, schedules, pending listings, counts & AI usage)." if role == "super_admin" else " in your assigned areas.")
-                )
-            for m in msgs:
-                css_cls = "pt-staff-msg-user" if m.get("role") == "user" else "pt-staff-msg-ai"
-                st.markdown(f'<div class="{css_cls}">{rich_text(m.get("content", ""))}</div>', unsafe_allow_html=True)
-
-        with st.form("staff_ai_form", clear_on_submit=True):
-            c_in, c_send = st.columns([4.2, 1.3], vertical_alignment="center")
-            with c_in:
-                user_q = st.text_input(
-                    "Ask Assistant",
-                    key="staff_ai_draft_input",
-                    label_visibility="collapsed",
-                    placeholder="Ask read-only question...",
-                )
-            with c_send:
-                sent_go = st.form_submit_button("Send", type="primary", use_container_width=True)
-
-        if sent_go and user_q.strip():
-            q_clean = user_q.strip()
-            msgs.append({"role": "user", "content": q_clean})
-            res = staff_assistant.run_staff_assistant_turn(
-                q_clean,
-                role=role,
-                agent_name=agent_name,
-                history_contents=st.session_state.get("staff_ai_gemini_contents") or [],
-            )
-            msgs.append({"role": "assistant", "content": res.get("reply", "")})
-            st.session_state["staff_ai_messages"] = msgs
-            st.session_state["staff_ai_gemini_contents"] = res.get("history_contents") or []
-            st.rerun()
 
 
 # ==============================================================================

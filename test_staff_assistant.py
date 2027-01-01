@@ -412,13 +412,47 @@ def main() -> int:
             agent_usage_src = _fn_src("_render_agent_ai_usage_tab")
             sa_usage_src = _fn_src("_render_super_admin_ai_usage_tab")
 
+            widget_src = _fn_src("_render_staff_ai_widget")
+            chips_fn_node = next(
+                (n for n in admin_tree.body if isinstance(n, ast.FunctionDef) and n.name == "_staff_ai_suggested_questions"),
+                None,
+            )
+            chips_ns: dict = {"List": list}
+            if chips_fn_node is not None:
+                exec(compile(ast.Module(body=[chips_fn_node], type_ignores=[]), "admin.py", "exec"), chips_ns)
+            agent_chips = chips_ns["_staff_ai_suggested_questions"]("agent") if "_staff_ai_suggested_questions" in chips_ns else []
+            sa_chips = chips_ns["_staff_ai_suggested_questions"]("super_admin") if "_staff_ai_suggested_questions" in chips_ns else []
+            agent_chips_l = " ".join(agent_chips).lower()
+
             check(
-                "admin.py wires floating bottom-right widget outside fragment, cleared on logout, & AI Assistant usage",
-                "pt-staff-fab-marker" in admin_src
-                and "pt-staff-panel-marker" in admin_src
+                "admin.py wires floating bottom-right Chatbase-style widget outside fragment, greeting & 3 role chips, cleared on logout",
+                ".st-key-staff_ai_fab" in admin_src
+                and ".st-key-staff_ai_panel" in admin_src
+                and ".st-key-staff_ai_chips" in admin_src
+                and "pt-staff-fab-marker" not in admin_src
+                and "pt-staff-panel-marker" not in admin_src
+                and "width: 60px !important" in admin_src
+                and "border-radius: 50% !important" in admin_src
                 and "position: fixed !important" in admin_src
-                and "width: min(420px, calc(100vw - 24px))" in admin_src
-                and "LOGO_URI" in _fn_src("_render_staff_ai_widget")
+                and "width: min(380px, calc(100vw - 24px))" in admin_src
+                and "height: min(560px, calc(100vh - 120px))" in admin_src
+                and "color: #FFFFFF !important" in admin_src
+                and ".st-key-staff_ai_fab button[data-testid=\"stBaseButton-secondary\"]" in admin_src
+                and ".st-key-staff_ai_header button[data-testid=\"stBaseButton-secondary\"]" in admin_src
+                and 'st.container(key="staff_ai_fab"' in widget_src
+                and 'st.container(key="staff_ai_panel"' in widget_src
+                and 'st.container(key="staff_ai_chips"' in widget_src
+                and "I&#x27;m Prime Time AI Assistant. Ask a read-only question below." in widget_src
+                and "<script" not in widget_src.lower()
+                and "javascript:" not in widget_src.lower()
+                and "<a " not in widget_src.lower()
+                and len(agent_chips) == 3
+                and len(sa_chips) == 3
+                and "my " in agent_chips_l
+                and "agency" not in agent_chips_l
+                and "pending" not in agent_chips_l
+                and "ai usage" not in agent_chips_l
+                and "LOGO_URI" in widget_src
                 and "_render_staff_ai_widget" in dash_src
                 and "_render_staff_ai_widget" in sa_src
                 and "_render_staff_ai_widget" not in login_src
