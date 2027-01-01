@@ -361,6 +361,8 @@ st.markdown(
         gap: 0 !important;
     }
     .st-key-staff_ai_fab button {
+        position: relative !important;
+        overflow: hidden !important;
         width: 60px !important;
         height: 60px !important;
         min-height: 60px !important;
@@ -414,13 +416,18 @@ st.markdown(
         flex: 0 0 auto !important;
         background: #0F2A4A !important;
         border-bottom: 2px solid #B08D57 !important;
-        padding: 8px 12px !important;
+        padding: 12px 14px 14px 14px !important;
         margin: 0 !important;
         gap: 0 !important;
     }
     .st-key-staff_ai_header [data-testid="stHorizontalBlock"] {
         align-items: center !important;
         gap: 6px !important;
+    }
+    .st-key-staff_ai_header [data-testid="stElementContainer"],
+    .st-key-staff_ai_header .stMarkdown {
+        margin: 0 !important;
+        padding: 0 !important;
     }
     .st-key-staff_ai_header button {
         background: rgba(255, 255, 255, 0.10) !important;
@@ -456,11 +463,24 @@ st.markdown(
     .st-key-staff_ai_msgs {
         flex: 1 1 auto !important;
         min-height: 0 !important;
+        display: flex !important;
+        flex-direction: column !important;
+        gap: 12px !important;
         overflow-y: auto !important;
         overflow-x: hidden !important;
-        padding: 10px 12px !important;
+        padding: 14px 12px !important;
         background: #FFFFFF !important;
-        gap: 6px !important;
+    }
+    .st-key-staff_ai_msgs > [data-testid="stElementContainer"],
+    .st-key-staff_ai_msgs > .stElementContainer,
+    .st-key-staff_ai_msgs > div {
+        flex: 0 0 auto !important;
+        margin: 0 !important;
+        width: 100% !important;
+    }
+    .st-key-staff_ai_msgs .stMarkdown {
+        margin: 0 !important;
+        height: auto !important;
     }
     .st-key-staff_ai_chips {
         display: flex !important;
@@ -545,7 +565,7 @@ st.markdown(
         font-size: 1.08rem;
         font-weight: 700;
         color: #FFFFFF;
-        line-height: 1.1;
+        line-height: 1.18;
         white-space: nowrap;
         overflow: hidden;
         text-overflow: ellipsis;
@@ -553,31 +573,43 @@ st.markdown(
     .pt-staff-head-sub {
         font-size: 0.69rem;
         color: #D8B982;
-        line-height: 1.15;
+        line-height: 1.25;
+        margin-top: 3px;
+        padding-bottom: 2px;
     }
     .pt-staff-msg-user {
+        display: block;
+        box-sizing: border-box;
         background: #0F2A4A;
         color: #FFFFFF;
         border-radius: 12px 12px 3px 12px;
-        padding: 7px 10px;
-        margin: 0 0 6px 28px;
+        padding: 10px 13px;
+        margin: 0 0 2px 28px;
         font-size: 0.82rem;
-        line-height: 1.38;
+        line-height: 1.48;
         overflow-wrap: anywhere;
+        word-break: break-word;
     }
     .pt-staff-msg-user * {
         color: #FFFFFF !important;
     }
     .pt-staff-msg-ai {
+        display: block;
+        box-sizing: border-box;
         background: #F7F4EE;
         color: #1B2430;
         border: 1px solid #E3E7ED;
         border-radius: 12px 12px 12px 3px;
-        padding: 7px 10px;
-        margin: 0 28px 6px 0;
+        padding: 10px 13px;
+        margin: 0 28px 2px 0;
         font-size: 0.82rem;
-        line-height: 1.4;
+        line-height: 1.48;
         overflow-wrap: anywhere;
+        word-break: break-word;
+    }
+    .pt-staff-typing {
+        color: #6B7685;
+        font-style: italic;
     }
     .pt-staff-greet-head {
         display: flex;
@@ -2239,6 +2271,8 @@ def _clear_staff_ai_session() -> None:
         "staff_ai_messages",
         "staff_ai_gemini_contents",
         "staff_ai_draft_input",
+        "staff_ai_busy",
+        "staff_ai_pending_prompt",
     ):
         st.session_state.pop(key, None)
 
@@ -2256,8 +2290,12 @@ def _toggle_staff_ai_widget() -> None:
 
 
 def _clear_staff_ai_chat() -> None:
+    if bool(st.session_state.get("staff_ai_busy")):
+        return
     st.session_state["staff_ai_messages"] = []
     st.session_state["staff_ai_gemini_contents"] = []
+    st.session_state.pop("staff_ai_busy", None)
+    st.session_state.pop("staff_ai_pending_prompt", None)
 
 
 def _staff_ai_suggested_questions(role: str) -> List[str]:
@@ -2275,22 +2313,18 @@ def _staff_ai_suggested_questions(role: str) -> List[str]:
     ]
 
 
-def _send_staff_ai_question(question_text: str, role: str, agent_name: str) -> None:
-    """Append a user prompt, execute read-only staff assistant turn, and rerun cleanly."""
+def _queue_staff_ai_question(question_text: str) -> None:
+    """Append user prompt and trigger an immediate busy rerun showing Typing... with locked controls."""
+    if bool(st.session_state.get("staff_ai_busy")):
+        return
     q_clean = str(question_text or "").strip()
     if not q_clean:
         return
     msgs = list(st.session_state.get("staff_ai_messages") or [])
     msgs.append({"role": "user", "content": q_clean})
-    res = staff_assistant.run_staff_assistant_turn(
-        q_clean,
-        role=role,
-        agent_name=agent_name,
-        history_contents=st.session_state.get("staff_ai_gemini_contents") or [],
-    )
-    msgs.append({"role": "assistant", "content": res.get("reply", "")})
     st.session_state["staff_ai_messages"] = msgs
-    st.session_state["staff_ai_gemini_contents"] = res.get("history_contents") or []
+    st.session_state["staff_ai_pending_prompt"] = q_clean
+    st.session_state["staff_ai_busy"] = True
     st.rerun()
 
 
@@ -2307,21 +2341,28 @@ def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") 
         st.session_state["staff_ai_messages"] = []
         st.session_state["staff_ai_gemini_contents"] = []
         st.session_state["staff_ai_open"] = False
+        st.session_state["staff_ai_busy"] = False
+        st.session_state["staff_ai_pending_prompt"] = ""
 
     is_open = bool(st.session_state.get("staff_ai_open"))
     if not is_open and LOGO_URI:
         st.markdown(
             f"<style>"
+            f".st-key-staff_ai_fab button > div {{ display: none !important; }}"
             f".st-key-staff_ai_fab button::before {{"
-            f'content: ""; display: block; width: 34px; height: 34px; border-radius: 50%; '
-            f'background: #FFFFFF url("{LOGO_URI}") center / 24px 24px no-repeat;'
+            f'content: ""; position: absolute !important; inset: 0 !important; '
+            f'width: 100% !important; height: 100% !important; border-radius: 50% !important; '
+            f'background: #FFFFFF url("{LOGO_URI}") center / 70% 70% no-repeat !important;'
             f"}}"
             f"</style>",
             unsafe_allow_html=True,
         )
 
     if is_open:
+        pending_prompt = str(st.session_state.get("staff_ai_pending_prompt") or "").strip()
+        is_busy = bool(st.session_state.get("staff_ai_busy")) and bool(pending_prompt)
         quota = staff_assistant.get_staff_daily_usage(role, agent_name or "Super Admin")
+
         with st.container(key="staff_ai_panel", border=True):
             with st.container(key="staff_ai_header", border=False):
                 h_left, h_clear, h_close = st.columns([6.6, 1.1, 1.1], vertical_alignment="center")
@@ -2335,7 +2376,14 @@ def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") 
                         unsafe_allow_html=True,
                     )
                 with h_clear:
-                    st.button("↺", key="staff_ai_clear_btn", on_click=_clear_staff_ai_chat, help="Clear chat", use_container_width=True)
+                    st.button(
+                        "↺",
+                        key="staff_ai_clear_btn",
+                        on_click=_clear_staff_ai_chat,
+                        disabled=is_busy,
+                        help="Clear chat",
+                        use_container_width=True,
+                    )
                 with h_close:
                     st.button("×", key="staff_ai_close_btn", on_click=_close_staff_ai_widget, help="Close", use_container_width=True)
 
@@ -2360,12 +2408,15 @@ def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") 
                                 chip_q,
                                 key=f"staff_ai_chip_{role}_{idx}",
                                 type="secondary",
+                                disabled=is_busy,
                                 use_container_width=False,
                             ):
-                                _send_staff_ai_question(chip_q, role, agent_name)
+                                _queue_staff_ai_question(chip_q)
                 for m in msgs:
                     css_cls = "pt-staff-msg-user" if m.get("role") == "user" else "pt-staff-msg-ai"
                     st.markdown(f'<div class="{css_cls}">{rich_text(m.get("content", ""))}</div>', unsafe_allow_html=True)
+                if is_busy:
+                    st.markdown('<div class="pt-staff-msg-ai pt-staff-typing">Typing...</div>', unsafe_allow_html=True)
 
             with st.container(key="staff_ai_input_bar", border=False):
                 with st.form("staff_ai_form", clear_on_submit=True):
@@ -2376,12 +2427,38 @@ def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") 
                             key="staff_ai_draft_input",
                             label_visibility="collapsed",
                             placeholder="Message...",
+                            disabled=is_busy,
                         )
                     with c_send:
-                        sent_go = st.form_submit_button("➤", type="primary", use_container_width=True)
+                        sent_go = st.form_submit_button("➤", type="primary", disabled=is_busy, use_container_width=True)
 
-            if sent_go and user_q.strip():
-                _send_staff_ai_question(user_q, role, agent_name)
+            if not is_busy and sent_go and user_q.strip():
+                _queue_staff_ai_question(user_q)
+
+        if is_busy and pending_prompt:
+            try:
+                res = staff_assistant.run_staff_assistant_turn(
+                    pending_prompt,
+                    role=role,
+                    agent_name=agent_name,
+                    history_contents=st.session_state.get("staff_ai_gemini_contents") or [],
+                )
+                reply_text = str(res.get("reply") or "").strip() or "AI Assistant is temporarily unavailable. Please try again in a moment."
+                updated_msgs = list(st.session_state.get("staff_ai_messages") or [])
+                updated_msgs.append({"role": "assistant", "content": reply_text})
+                st.session_state["staff_ai_messages"] = updated_msgs
+                if res.get("history_contents") is not None:
+                    st.session_state["staff_ai_gemini_contents"] = res.get("history_contents") or []
+            except Exception:
+                updated_msgs = list(st.session_state.get("staff_ai_messages") or [])
+                updated_msgs.append(
+                    {"role": "assistant", "content": "AI Assistant is temporarily unavailable. Please try again in a moment."}
+                )
+                st.session_state["staff_ai_messages"] = updated_msgs
+            finally:
+                st.session_state["staff_ai_busy"] = False
+                st.session_state["staff_ai_pending_prompt"] = ""
+            st.rerun()
 
     with st.container(key="staff_ai_fab", border=False):
         st.button(

@@ -14,10 +14,16 @@ Security & Data Guarantees:
 from __future__ import annotations
 
 import csv
+import fcntl
 import json
 import os
 import re
+import tempfile
+import threading
+import time
+import uuid
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from google import genai
@@ -38,6 +44,10 @@ MAX_STAFF_INPUT_CHARS = 1200
 MAX_TOOL_TURNS = 5
 MAX_STAFF_HISTORY_MESSAGES = 16
 RATE_BUCKET = "staff_assistant_limits"
+STAFF_INFLIGHT_TIMEOUT_SECONDS = 90.0
+_INFLIGHT_STATE_FILE = "staff_assistant_inflight.json"
+_INFLIGHT_LOCK_FILE = ".staff_assistant_inflight.lock"
+_inflight_thread_lock = threading.RLock()
 
 _SECRET_LEAK_RE = re.compile(
     r"(?:ADMIN_PASS_[A-Z0-9_]+|SUPER_ADMIN_PASS|DESK_SERVER_TOKEN|DESK_ADMIN_KEY|"
@@ -319,6 +329,113 @@ def _consume_staff_daily_quota(
     durable.save_state(RATE_BUCKET, status["key"], new_used)
     updated = dict(status, used=new_used, remaining=max(0, status["limit"] - new_used))
     return True, updated
+
+
+def _inflight_user_key(role: str, staff_user: str) -> str:
+    clean_role = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(role or "unknown")).lower()
+    clean_user = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(staff_user or "unknown")).lower()
+    return f"{clean_role}:{clean_user}"
+
+
+def _read_inflight_unlocked(state_path: Path) -> Dict[str, Dict[str, Any]]:
+    if not state_path.exists():
+        return {}
+    try:
+        raw = json.loads(state_path.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_inflight_unlocked(state_path: Path, data: Dict[str, Dict[str, Any]]) -> None:
+    state_path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(dir=str(state_path.parent), prefix=".staff_inflight_", suffix=".tmp")
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, state_path)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def _acquire_staff_inflight_lock(
+    role: str,
+    staff_user: str,
+    *,
+    timeout_seconds: float = STAFF_INFLIGHT_TIMEOUT_SECONDS,
+    now_ts: Optional[float] = None,
+) -> Tuple[bool, str]:
+    """
+    Acquire a thread- and multi-tab-safe per-user in-progress lock under durable.state_dir().
+    Stale locks older than `timeout_seconds` are reclaimed automatically so stuck turns recover.
+    """
+    sdir = durable.state_dir()
+    sdir.mkdir(parents=True, exist_ok=True)
+    state_path = sdir / _INFLIGHT_STATE_FILE
+    lock_path = sdir / _INFLIGHT_LOCK_FILE
+    user_key = _inflight_user_key(role, staff_user)
+    cur_ts = float(now_ts if now_ts is not None else time.time())
+    ttl = max(0.001, float(timeout_seconds))
+
+    with _inflight_thread_lock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = _read_inflight_unlocked(state_path)
+                changed = False
+                for k in list(data.keys()):
+                    entry = data.get(k)
+                    if not isinstance(entry, dict):
+                        del data[k]
+                        changed = True
+                        continue
+                    try:
+                        acq = float(entry.get("acquired_at", 0.0))
+                    except (TypeError, ValueError):
+                        acq = 0.0
+                    if (cur_ts - acq) >= ttl:
+                        del data[k]
+                        changed = True
+
+                if user_key in data:
+                    if changed:
+                        _write_inflight_unlocked(state_path, data)
+                    return False, ""
+
+                token = uuid.uuid4().hex
+                data[user_key] = {"token": token, "acquired_at": cur_ts}
+                _write_inflight_unlocked(state_path, data)
+                return True, token
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+
+
+def _release_staff_inflight_lock(role: str, staff_user: str, token: str) -> None:
+    """Release the per-user in-progress lock only if our token still owns it."""
+    if not token:
+        return
+    sdir = durable.state_dir()
+    state_path = sdir / _INFLIGHT_STATE_FILE
+    lock_path = sdir / _INFLIGHT_LOCK_FILE
+    if not sdir.exists():
+        return
+    user_key = _inflight_user_key(role, staff_user)
+
+    with _inflight_thread_lock:
+        with open(lock_path, "a+", encoding="utf-8") as lf:
+            fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+            try:
+                data = _read_inflight_unlocked(state_path)
+                entry = data.get(user_key)
+                if isinstance(entry, dict) and entry.get("token") == token:
+                    del data[user_key]
+                    _write_inflight_unlocked(state_path, data)
+            finally:
+                fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
 
 
 def _filter_exclusive_agent_chats(
@@ -875,6 +992,80 @@ def build_staff_system_instruction(scope: Dict[str, Any], now: Optional[datetime
     )
 
 
+_ROMAN_URDU_HINT_RE = re.compile(
+    r"\b(?:kya|kia|ki|ka|ke|ko|se|mein|hai|hain|hun|hoon|tha|thi|the|mujhe|mujh|aap|ap|"
+    r"tum|woh|wo|unka|unki|unke|mera|meri|mere|hamara|hamari|dikhao|batao|bataen|bataiye|"
+    r"kitni|kitne|kitna|kab|kahan|kaun|kon|chahiye|karo|karen|krna|krne|nhi|nahi|nai|"
+    r"doosre|dosre|dusre|sakta|sakti|koi|wala|wali|wale)\b",
+    flags=re.IGNORECASE,
+)
+
+_GENERIC_OTHER_AGENT_RE = re.compile(
+    r"\b(?:other|another|doosr[aei]|dosr[aei]|dusr[aei]|all|sab|baqi|baaki|every)\s+agents?\b",
+    flags=re.IGNORECASE,
+)
+
+_CUSTOMER_SAME_NAME_CONTEXT_RE = re.compile(
+    r"\b(?:customer|client|buyer|guest|visitor|lead|tenant|"
+    r"mera\s+customer|meri\s+customer|mere\s+customer|"
+    r"mera\s+client|meri\s+client|mere\s+client|"
+    r"with\s+me|mere\s+sath|meri\s+viewing)\b",
+    flags=re.IGNORECASE,
+)
+
+
+def _looks_roman_urdu(text: str) -> bool:
+    return bool(_ROMAN_URDU_HINT_RE.search(str(text or "")))
+
+
+def _check_other_agent_privacy(user_text: str, scope: Dict[str, Any]) -> Tuple[bool, str]:
+    """
+    Block an agent from asking about another agent's info BEFORE Gemini or quota consumption.
+    Uses agent names dynamically from agents.csv (excluding self).
+    Allows explicit questions about the logged-in agent's own customer sharing an agent's name.
+    Super Admin is unrestricted.
+    """
+    if scope.get("role") != "agent":
+        return True, ""
+
+    raw = str(user_text or "").strip()
+    refusal = (
+        "Main aap ko doosre agent ki information nahi de sakta."
+        if _looks_roman_urdu(raw)
+        else "I can't share another agent's information."
+    )
+
+    if _GENERIC_OTHER_AGENT_RE.search(raw):
+        return False, refusal
+
+    self_low = str(scope.get("agent_name", "")).strip().lower()
+    other_names = sorted(
+        {
+            str(a.get("agent_name", "")).strip()
+            for a in (scope.get("all_agents") or [])
+            if str(a.get("agent_name", "")).strip()
+            and str(a.get("agent_name", "")).strip().lower() != self_low
+        },
+        key=len,
+        reverse=True,
+    )
+    if not other_names:
+        return True, ""
+
+    has_customer_context = bool(_CUSTOMER_SAME_NAME_CONTEXT_RE.search(raw))
+    for other_name in other_names:
+        escaped = re.escape(other_name)
+        if not re.search(rf"\b{escaped}\b", raw, flags=re.IGNORECASE):
+            continue
+        explicit_agent_ref = bool(
+            re.search(rf"\b(?:agent\s+{escaped}|{escaped}\s+agent)\b", raw, flags=re.IGNORECASE)
+        )
+        if explicit_agent_ref or not has_customer_context:
+            return False, refusal
+
+    return True, ""
+
+
 def _check_staff_input_safe(user_text: str) -> Tuple[bool, str]:
     raw = str(user_text or "")
     if len(raw) > MAX_STAFF_INPUT_CHARS:
@@ -909,6 +1100,7 @@ def run_staff_assistant_turn(
     now: Optional[datetime] = None,
     daily_limit: Optional[int] = None,
     model_name: str = GEMINI_MODEL,
+    lock_timeout_seconds: float = STAFF_INFLIGHT_TIMEOUT_SECONDS,
 ) -> Dict[str, Any]:
     """
     Execute up to MAX_TOOL_TURNS read-only Gemini loop for logged-in staff.
@@ -925,6 +1117,7 @@ def run_staff_assistant_turn(
             "quota": None,
         }
 
+    current_quota = get_staff_daily_usage(scope["role"], scope["staff_user"], now=now, daily_limit=daily_limit)
     clean_q = str(user_text or "").strip()
     if not clean_q:
         return {
@@ -932,22 +1125,17 @@ def run_staff_assistant_turn(
             "reply": "Please type a question.",
             "history_contents": hist,
             "tools_used": [],
-            "quota": get_staff_daily_usage(scope["role"], scope["staff_user"], now=now, daily_limit=daily_limit),
+            "quota": current_quota,
         }
 
-    allowed_quota, quota_info = _consume_staff_daily_quota(
-        scope["role"],
-        scope["staff_user"],
-        now=now,
-        daily_limit=daily_limit,
-    )
-    if not allowed_quota:
+    privacy_ok, privacy_reply = _check_other_agent_privacy(clean_q, scope)
+    if not privacy_ok:
         return {
-            "status": "limit_reached",
-            "reply": f"Daily AI Assistant limit reached ({quota_info['limit']} messages/day). Please try again tomorrow.",
-            "history_contents": hist,
+            "status": "blocked",
+            "reply": privacy_reply,
+            "history_contents": hist[-MAX_STAFF_HISTORY_MESSAGES:],
             "tools_used": [],
-            "quota": quota_info,
+            "quota": current_quota,
         }
 
     safe_in, block_reply = _check_staff_input_safe(clean_q)
@@ -959,105 +1147,142 @@ def run_staff_assistant_turn(
             "reply": block_reply,
             "history_contents": hist[-MAX_STAFF_HISTORY_MESSAGES:],
             "tools_used": [],
-            "quota": quota_info,
+            "quota": current_quota,
         }
 
-    if client is None:
-        api_key = os.getenv("GEMINI_API_KEY") or ""
-        if not api_key:
+    lock_acquired, lock_token = _acquire_staff_inflight_lock(
+        scope["role"],
+        scope["staff_user"],
+        timeout_seconds=lock_timeout_seconds,
+    )
+    if not lock_acquired:
+        busy_msg = (
+            "Aap ka pichla sawal abhi process ho raha hai. Baraye meherbani jawab aane ka intezar karein."
+            if _looks_roman_urdu(clean_q)
+            else "Your previous message is still being processed. Please wait for the reply before sending another."
+        )
+        return {
+            "status": "busy",
+            "reply": busy_msg,
+            "history_contents": hist[-MAX_STAFF_HISTORY_MESSAGES:],
+            "tools_used": [],
+            "quota": current_quota,
+        }
+
+    try:
+        if client is None:
+            api_key = os.getenv("GEMINI_API_KEY") or ""
+            if not api_key:
+                return {
+                    "status": "error",
+                    "reply": "Gemini API key is not configured.",
+                    "history_contents": hist,
+                    "tools_used": [],
+                    "quota": current_quota,
+                }
+            client = genai.Client(api_key=api_key)
+
+        allowed_quota, quota_info = _consume_staff_daily_quota(
+            scope["role"],
+            scope["staff_user"],
+            now=now,
+            daily_limit=daily_limit,
+        )
+        if not allowed_quota:
             return {
-                "status": "error",
-                "reply": "Gemini API key is not configured.",
+                "status": "limit_reached",
+                "reply": f"Daily AI Assistant limit reached ({quota_info['limit']} messages/day). Please try again tomorrow.",
                 "history_contents": hist,
                 "tools_used": [],
                 "quota": quota_info,
             }
-        client = genai.Client(api_key=api_key)
 
-    decls = list(_SHARED_TOOL_DECLS)
-    if scope["role"] == "super_admin":
-        decls.extend(_SUPER_ADMIN_TOOL_DECLS)
+        decls = list(_SHARED_TOOL_DECLS)
+        if scope["role"] == "super_admin":
+            decls.extend(_SUPER_ADMIN_TOOL_DECLS)
 
-    config = types.GenerateContentConfig(
-        system_instruction=build_staff_system_instruction(scope, now=now),
-        tools=[types.Tool(function_declarations=decls)],
-        temperature=0.1,
-    )
+        config = types.GenerateContentConfig(
+            system_instruction=build_staff_system_instruction(scope, now=now),
+            tools=[types.Tool(function_declarations=decls)],
+            temperature=0.1,
+        )
 
-    working = list(hist)
-    working.append(types.Content(role="user", parts=[types.Part.from_text(text=clean_q)]))
-    tools_used: List[str] = []
-    allow_phones = False
-    final_text = ""
+        working = list(hist)
+        working.append(types.Content(role="user", parts=[types.Part.from_text(text=clean_q)]))
+        tools_used: List[str] = []
+        allow_phones = False
+        final_text = ""
 
-    tok = ai_usage.enter_usage_context(
-        ai_usage.STAFF_ASSISTANT_SOURCE,
-        "",
-        staff_user=scope["staff_user"],
-    )
-    try:
-        for _ in range(MAX_TOOL_TURNS):
-            try:
-                response = brain.call_gemini_with_retry(
-                    client=client,
-                    model=model_name,
-                    contents=working,
-                    config=config,
-                    usage_source=ai_usage.STAFF_ASSISTANT_SOURCE,
-                    usage_chat_id="",
-                )
-            except Exception:
-                return {
-                    "status": "error",
-                    "reply": "AI Assistant is temporarily unavailable. Please try again in a moment.",
-                    "history_contents": hist,
-                    "tools_used": tools_used,
-                    "quota": quota_info,
-                }
+        tok = ai_usage.enter_usage_context(
+            ai_usage.STAFF_ASSISTANT_SOURCE,
+            "",
+            staff_user=scope["staff_user"],
+        )
+        try:
+            for _ in range(MAX_TOOL_TURNS):
+                try:
+                    response = brain.call_gemini_with_retry(
+                        client=client,
+                        model=model_name,
+                        contents=working,
+                        config=config,
+                        usage_source=ai_usage.STAFF_ASSISTANT_SOURCE,
+                        usage_chat_id="",
+                    )
+                except Exception:
+                    return {
+                        "status": "error",
+                        "reply": "AI Assistant is temporarily unavailable. Please try again in a moment.",
+                        "history_contents": hist,
+                        "tools_used": tools_used,
+                        "quota": quota_info,
+                    }
 
-            fcs = getattr(response, "function_calls", None) or []
-            if fcs:
+                fcs = getattr(response, "function_calls", None) or []
+                if fcs:
+                    if getattr(response, "candidates", None) and response.candidates[0].content:
+                        working.append(response.candidates[0].content)
+                    resp_parts: List[types.Part] = []
+                    for fc in fcs:
+                        fn_name = str(getattr(fc, "name", "") or "")
+                        fn_args = dict(getattr(fc, "args", None) or {})
+                        tools_used.append(fn_name)
+                        tool_res, exposed_phone = execute_staff_tool(fn_name, fn_args, scope, now=now)
+                        if exposed_phone:
+                            allow_phones = True
+                        resp_parts.append(
+                            types.Part.from_function_response(
+                                name=fn_name,
+                                response={"result": tool_res},
+                            )
+                        )
+                    working.append(types.Content(role="tool", parts=resp_parts))
+                    continue
+
                 if getattr(response, "candidates", None) and response.candidates[0].content:
                     working.append(response.candidates[0].content)
-                resp_parts: List[types.Part] = []
-                for fc in fcs:
-                    fn_name = str(getattr(fc, "name", "") or "")
-                    fn_args = dict(getattr(fc, "args", None) or {})
-                    tools_used.append(fn_name)
-                    tool_res, exposed_phone = execute_staff_tool(fn_name, fn_args, scope, now=now)
-                    if exposed_phone:
-                        allow_phones = True
-                    resp_parts.append(
-                        types.Part.from_function_response(
-                            name=fn_name,
-                            response={"result": tool_res},
-                        )
-                    )
-                working.append(types.Content(role="tool", parts=resp_parts))
-                continue
 
-            if getattr(response, "candidates", None) and response.candidates[0].content:
-                working.append(response.candidates[0].content)
+                raw_text = getattr(response, "text", None) or ""
+                if not raw_text and getattr(response, "candidates", None):
+                    parts = getattr(response.candidates[0].content, "parts", None) or []
+                    raw_text = "".join(getattr(p, "text", "") or "" for p in parts)
 
-            raw_text = getattr(response, "text", None) or ""
-            if not raw_text and getattr(response, "candidates", None):
-                parts = getattr(response.candidates[0].content, "parts", None) or []
-                raw_text = "".join(getattr(p, "text", "") or "" for p in parts)
+                final_text = _filter_staff_reply(raw_text, allow_phones=allow_phones)
+                if not final_text:
+                    final_text = "I could not find relevant records in the available data."
+                break
+        finally:
+            ai_usage.exit_usage_context(tok)
 
-            final_text = _filter_staff_reply(raw_text, allow_phones=allow_phones)
-            if not final_text:
-                final_text = "I could not find relevant records in the available data."
-            break
+        if not final_text:
+            final_text = "Please narrow down your question and try again."
+
+        return {
+            "status": "success",
+            "reply": final_text,
+            "history_contents": working[-MAX_STAFF_HISTORY_MESSAGES:],
+            "tools_used": tools_used,
+            "quota": quota_info,
+        }
     finally:
-        ai_usage.exit_usage_context(tok)
-
-    if not final_text:
-        final_text = "Please narrow down your question and try again."
-
-    return {
-        "status": "success",
-        "reply": final_text,
-        "history_contents": working[-MAX_STAFF_HISTORY_MESSAGES:],
-        "tools_used": tools_used,
-        "quota": quota_info,
-    }
+        _release_staff_inflight_lock(scope["role"], scope["staff_user"], lock_token)
