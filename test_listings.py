@@ -816,6 +816,9 @@ def main() -> int:
                     "edit_beds_109": "5",
                     "edit_baths_109": "4",
                     "edit_size_109": "2000",
+                    "edit_status_109": "booked",
+                    "edit_zameen_109": "https://www.zameen.com/Property/109.html",
+                    "edit_pending_booked_confirm_109": [{"customer_name": "Ali"}],
                     "edit_rem_109_photo_1.jpg": True,
                     "edit_upload_ver_109": 1,
                     "admin_agent": "Hamza",
@@ -843,8 +846,16 @@ def main() -> int:
             and "Read-only: ID #" in admin_latest
             and "Save Changes" in admin_latest
             and "edit_rem_" in admin_latest
+            and "edit_status_" in admin_latest
+            and "edit_zameen_" in admin_latest
+            and "edit_pending_booked_confirm_" in admin_latest
+            and "confirm_booked_with_viewings=confirm_with_viewings" in admin_latest
+            and "Confirm: Mark as Booked" in admin_latest
             and "active_edit_prop_dialog" not in ss_after_clear
             and "edit_price_109" not in ss_after_clear
+            and "edit_status_109" not in ss_after_clear
+            and "edit_zameen_109" not in ss_after_clear
+            and "edit_pending_booked_confirm_109" not in ss_after_clear
             and "edit_rem_109_photo_1.jpg" not in ss_after_clear
             and ss_after_clear.get("edit_upload_ver_109") == 2
             and ss_after_clear.get("admin_agent") == "Hamza",
@@ -967,6 +978,7 @@ def main() -> int:
                     "add_prop_submit_token": "abc123",
                     "add_prop_price": "50000000",
                     "add_prop_area": "Clifton",
+                    "add_prop_zameen": "https://www.zameen.com/Property/add.html",
                     "add_upload_ver": 0,
                     "admin_agent": "Hamza",
                 }
@@ -987,9 +999,11 @@ def main() -> int:
             and "on_dismiss=_clear_add_prop_dialog" in admin_latest
             and "add_property_by_agent(" in admin_latest
             and "add_prop_submit_token" in admin_latest
+            and "add_prop_zameen" in admin_latest
             and "active_add_prop_dialog" not in ss_add_after
             and "add_prop_submit_token" not in ss_add_after
             and "add_prop_price" not in ss_add_after
+            and "add_prop_zameen" not in ss_add_after
             and ss_add_after.get("add_upload_ver") == 1
             and ss_add_after.get("admin_agent") == "Hamza",
         )
