@@ -1060,7 +1060,7 @@ st.markdown(
         font-weight: 800;
         color: #0F2A4A;
         line-height: 1.25;
-        margin: 2px 0 3px 0;
+        margin: 10px 0 4px 0;
     }
     .pt-card-subline {
         font-size: 0.85rem;
