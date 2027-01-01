@@ -37,6 +37,7 @@ jobs:
           uv run python test_deploy_ready.py
           uv run python test_super_admin.py
           uv run python test_ai_usage.py
+          uv run python test_staff_assistant.py
           uv run python test_listings.py
           uv run python test_ux_confirm_resume.py
           uv run python test_durable.py

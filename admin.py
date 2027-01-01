@@ -85,9 +85,12 @@ from ai_usage import (
     set_manual_exchange_rate,
     summarize_agent_usage,
     summarize_chat_usage,
+    summarize_combined_usage,
+    summarize_staff_assistant_usage,
     summarize_super_admin_usage,
 )
 import guards
+import staff_assistant
 
 load_dotenv(BASE_DIR / ".env")
 
@@ -341,6 +344,114 @@ st.markdown(
         .week-grid { grid-template-columns: repeat(2, 1fr); }
         .hero-card { flex-direction: column; align-items: flex-start; }
         .hero-right { justify-content: flex-start; }
+    }
+
+    /* ---------- Floating Staff AI Assistant Widget ---------- */
+    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker),
+    [data-testid="stElementContainer"]:has(.pt-staff-panel-marker) {
+        height: 0 !important;
+        min-height: 0 !important;
+        margin: 0 !important;
+        padding: 0 !important;
+        overflow: hidden !important;
+    }
+    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] {
+        position: fixed !important;
+        bottom: 20px !important;
+        right: 20px !important;
+        width: auto !important;
+        z-index: 1000 !important;
+        margin: 0 !important;
+    }
+    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] button {
+        border-radius: 999px !important;
+        padding: 10px 18px !important;
+        background: #0F2A4A !important;
+        border: 1.5px solid #B08D57 !important;
+        color: #F7F4EE !important;
+        box-shadow: 0 8px 24px rgba(15, 42, 74, 0.24) !important;
+        font-weight: 600 !important;
+    }
+    [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] button:hover {
+        background: #173B66 !important;
+        border-color: #D8B982 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-staff-panel-marker) {
+        position: fixed !important;
+        bottom: 18px !important;
+        right: 18px !important;
+        width: min(420px, calc(100vw - 24px)) !important;
+        max-height: 82vh !important;
+        z-index: 1001 !important;
+        background: #FFFFFF !important;
+        border: 1.5px solid #B08D57 !important;
+        border-radius: 14px !important;
+        box-shadow: 0 14px 40px rgba(15, 42, 74, 0.24) !important;
+        padding: 10px 12px 12px 12px !important;
+        overflow-y: auto !important;
+    }
+    .pt-staff-head {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        background: #0F2A4A;
+        color: #F7F4EE;
+        border-radius: 10px;
+        padding: 8px 12px;
+        border-bottom: 2px solid #B08D57;
+    }
+    .pt-staff-head-logo {
+        width: 30px;
+        height: 30px;
+        border-radius: 7px;
+        background: #FFFFFF;
+        padding: 3px;
+        object-fit: contain;
+        flex-shrink: 0;
+    }
+    .pt-staff-head-title {
+        font-family: 'Cormorant Garamond', Georgia, serif;
+        font-size: 1.15rem;
+        font-weight: 700;
+        color: #FFFFFF;
+        line-height: 1.15;
+    }
+    .pt-staff-head-sub {
+        font-size: 0.72rem;
+        color: #D8B982;
+    }
+    .pt-staff-msg-user {
+        background: #0F2A4A;
+        color: #F7F4EE;
+        border-radius: 12px 12px 3px 12px;
+        padding: 8px 11px;
+        margin: 0 0 8px 26px;
+        font-size: 0.85rem;
+        line-height: 1.4;
+        overflow-wrap: anywhere;
+    }
+    .pt-staff-msg-ai {
+        background: #F7F4EE;
+        color: #1B2430;
+        border: 1px solid #E3E7ED;
+        border-radius: 12px 12px 12px 3px;
+        padding: 8px 11px;
+        margin: 0 26px 8px 0;
+        font-size: 0.85rem;
+        line-height: 1.42;
+        overflow-wrap: anywhere;
+    }
+    @media (max-width: 640px) {
+        [data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] {
+            bottom: 12px !important;
+            right: 12px !important;
+        }
+        [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-staff-panel-marker) {
+            bottom: 12px !important;
+            right: 12px !important;
+            width: calc(100vw - 24px) !important;
+            max-height: 84vh !important;
+        }
     }
     </style>
     """,
@@ -1311,6 +1422,7 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
         st.button("Refresh", use_container_width=True)
     with c3:
         if st.button("Log out", use_container_width=True):
+            _clear_staff_ai_session()
             st.session_state.pop("admin_agent", None)
             st.rerun()
 
@@ -1593,6 +1705,8 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
     elif st.session_state.get("active_add_prop_dialog"):
         _render_add_property_dialog(agent_name, areas)
 
+    _render_staff_ai_widget(role="agent", display_name=agent_name, agent_name=agent_name)
+
 
 def _render_pending_listing_cards(
     pending_items: List[Dict[str, Any]],
@@ -1762,22 +1876,40 @@ def _render_agent_ai_usage_tab(agent_name: str) -> None:
     top_chats = summary.get("top_chats") or []
     if not top_chats:
         empty_box("No tracked AI usage for your attributed chats yet.")
-        return
+    else:
+        top_rows = []
+        for ch in top_chats:
+            c_usd, c_pkr = format_cost_display(ch)
+            top_rows.append(
+                {
+                    "Chat ID": ch.get("chat_id", ""),
+                    "Last Activity (PKT)": ch.get("last_timestamp", ""),
+                    "Tokens": format_tokens_display(ch),
+                    "Estimated Cost (USD)": c_usd,
+                    "Estimated Cost (PKR)": c_pkr,
+                    "Models": ", ".join(ch.get("models") or []),
+                }
+            )
+        st.dataframe(top_rows, use_container_width=True, hide_index=True)
 
-    top_rows = []
-    for ch in top_chats:
-        c_usd, c_pkr = format_cost_display(ch)
-        top_rows.append(
-            {
-                "Chat ID": ch.get("chat_id", ""),
-                "Last Activity (PKT)": ch.get("last_timestamp", ""),
-                "Tokens": format_tokens_display(ch),
-                "Estimated Cost (USD)": c_usd,
-                "Estimated Cost (PKR)": c_pkr,
-                "Models": ", ".join(ch.get("models") or []),
-            }
-        )
-    st.dataframe(top_rows, use_container_width=True, hide_index=True)
+    # ---------- Separate AI Assistant Usage Section (Agent) ----------
+    st.markdown("---")
+    st.markdown("#### AI Assistant Usage (Read-Only Assistant)")
+    assist_summary = summarize_staff_assistant_usage(agent_name=agent_name, usd_to_pkr=rate_info.get("rate"))
+    a_today = assist_summary["agent_today"]
+    a_month = assist_summary["agent_this_month"]
+    a_total = assist_summary.get("agent_bucket") or {}
+    at_usd, at_pkr = format_cost_display(a_today)
+    am_usd, am_pkr = format_cost_display(a_month)
+    atotal_usd, atotal_pkr = format_cost_display(a_total)
+    st.markdown(
+        '<div class="stat-grid" style="grid-template-columns: repeat(3, 1fr);">'
+        + _u_stat("Assistant Today", format_tokens_display(a_today), f"{a_today['calls']} calls · {at_usd} · {at_pkr}")
+        + _u_stat("Assistant This Month", format_tokens_display(a_month), f"{a_month['calls']} calls · {am_usd} · {am_pkr}")
+        + _u_stat("Assistant Total", format_tokens_display(a_total), f"{a_total.get('calls', 0)} calls · {atotal_usd} · {atotal_pkr}")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
 
 
 def _render_super_admin_ai_usage_tab() -> None:
@@ -1786,16 +1918,17 @@ def _render_super_admin_ai_usage_tab() -> None:
         st.success(st.session_state.pop("super_admin_rate_notice"))
 
     rate_info = resolve_usd_to_pkr()
-    all_summary = summarize_super_admin_usage(month="all", usd_to_pkr=rate_info.get("rate"))
-    started_at = all_summary.get("tracking_started_at")
+    all_raw_probe = summarize_combined_usage(month="all", usd_to_pkr=rate_info.get("rate"), allow_fetch=False)
+    all_summary = all_raw_probe["chat_summary"]
+    started_at = all_raw_probe.get("tracking_started_at")
     started_txt = f"{started_at} (Asia/Karachi)" if started_at else "Tracking not started yet"
     cur_month = now_karachi().strftime("%Y-%m")
     month_choices = ["all"] + sorted({cur_month, *(all_summary.get("available_months") or [])}, reverse=True)
 
     st.markdown(
         '<div class="section-note">'
-        '<b>Estimated</b> Gemini API token and cost summary across all chats (single-agent + <b>Unassigned / Shared</b>). '
-        'No chat is counted twice. '
+        '<b>Estimated</b> Gemini API token and cost summary across customer chats (single-agent + <b>Unassigned / Shared</b>) '
+        'and staff <b>AI Assistant</b> usage. No chat or assistant call is counted twice. '
         f'<br><b>Tracking started:</b> {esc(started_txt)}'
         '</div>',
         unsafe_allow_html=True,
@@ -1834,9 +1967,15 @@ def _render_super_admin_ai_usage_tab() -> None:
                 st.session_state["super_admin_rate_notice"] = res.get("message", "Switched back to Auto rate.")
                 st.rerun()
 
-    sa_summary = summarize_super_admin_usage(month=sel_month, usd_to_pkr=rate_info.get("rate"))
+    combined = summarize_combined_usage(month=sel_month, usd_to_pkr=rate_info.get("rate"), allow_fetch=False)
+    sa_summary = combined["chat_summary"]
+    assist_summary = combined["assistant_summary"]
     totals = sa_summary["totals"]
+    a_totals = combined["assistant_totals"]
+    c_totals = combined["combined_totals"]
     tot_usd, tot_pkr = format_cost_display(totals)
+    comb_usd, comb_pkr = format_cost_display(c_totals)
+    asst_usd, asst_pkr = format_cost_display(a_totals)
 
     def _sa_u_stat(label: str, val: str, sub: str) -> str:
         return (
@@ -1847,13 +1986,16 @@ def _render_super_admin_ai_usage_tab() -> None:
 
     st.markdown(
         '<div class="stat-grid">'
-        + _sa_u_stat("Total Tokens", format_tokens_display(totals), f"{totals['calls']} tracked API call(s)")
-        + _sa_u_stat("Estimated Cost (USD)", tot_usd, "missing model rates marked unknown" if totals["has_unknown_cost"] else "based on configured rates")
-        + _sa_u_stat("Estimated Cost (PKR)", tot_pkr, f"at rate {rate_info.get('rate') or 'N/A'}")
-        + _sa_u_stat("Tracked Chats", str(totals["chat_count"]), "unique attributed chats")
+        + _sa_u_stat("Combined Tokens (All)", format_tokens_display(c_totals), f"{c_totals['calls']} total API call(s) · no double-counting")
+        + _sa_u_stat("Combined Estimated USD", comb_usd, f"Chat {tot_usd} + Assistant {asst_usd}")
+        + _sa_u_stat("Combined Estimated PKR", comb_pkr, f"at rate {rate_info.get('rate') or 'N/A'}")
+        + _sa_u_stat("Customer Chats", str(totals["chat_count"]), f"{format_tokens_display(totals)} · {tot_usd}")
+        + _sa_u_stat("AI Assistant Calls", str(a_totals["calls"]), f"{format_tokens_display(a_totals)} · {asst_usd}")
         + '</div>',
         unsafe_allow_html=True,
     )
+
+    st.markdown("#### Customer Chat Usage")
 
     table_rows = []
     for row in sa_summary.get("rows") or []:
@@ -1885,6 +2027,153 @@ def _render_super_admin_ai_usage_tab() -> None:
         }
     )
     st.dataframe(table_rows, use_container_width=True, hide_index=True)
+
+    # ---------- Separate AI Assistant Section (Super Admin) ----------
+    st.markdown("#### AI Assistant Usage (Read-Only Staff Assistant)")
+    assist_table = []
+    for row in assist_summary.get("rows") or []:
+        ar_usd, ar_pkr = format_cost_display(row)
+        assist_table.append(
+            {
+                "Staff User": row.get("owner", ""),
+                "Calls": int(row.get("calls", 0)),
+                "Input Tokens": int(row.get("input_tokens", 0)),
+                "Output Tokens (incl. thinking)": int(row.get("output_tokens", 0)),
+                "Cached Tokens": int(row.get("cached_tokens", 0)),
+                "Total Tokens": format_tokens_display(row),
+                "Estimated Cost (USD)": ar_usd,
+                "Estimated Cost (PKR)": ar_pkr,
+            }
+        )
+    assist_table.append(
+        {
+            "Staff User": "AI Assistant Subtotal",
+            "Calls": int(a_totals.get("calls", 0)),
+            "Input Tokens": int(a_totals.get("input_tokens", 0)),
+            "Output Tokens (incl. thinking)": int(a_totals.get("output_tokens", 0)),
+            "Cached Tokens": int(a_totals.get("cached_tokens", 0)),
+            "Total Tokens": format_tokens_display(a_totals),
+            "Estimated Cost (USD)": asst_usd,
+            "Estimated Cost (PKR)": asst_pkr,
+        }
+    )
+    st.dataframe(assist_table, use_container_width=True, hide_index=True)
+
+
+def _clear_staff_ai_session() -> None:
+    """Clear floating AI Assistant panel state and session chat history cleanly."""
+    for key in (
+        "staff_ai_open",
+        "staff_ai_owner",
+        "staff_ai_messages",
+        "staff_ai_gemini_contents",
+        "staff_ai_draft_input",
+    ):
+        st.session_state.pop(key, None)
+
+
+def _close_staff_ai_widget() -> None:
+    st.session_state["staff_ai_open"] = False
+
+
+def _open_staff_ai_widget() -> None:
+    st.session_state["staff_ai_open"] = True
+
+
+def _clear_staff_ai_chat() -> None:
+    st.session_state["staff_ai_messages"] = []
+    st.session_state["staff_ai_gemini_contents"] = []
+
+
+def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") -> None:
+    """
+    Render floating bottom-right Read-Only Prime Time AI Assistant widget.
+    Placed outside @st.fragment(run_every=CHAT_REFRESH_SECONDS) so 5s Conversations
+    auto-refresh never closes the panel or clears typed input. Never rendered on login.
+    """
+    owner_sig = f"{role}:{agent_name or 'Super Admin'}"
+    if st.session_state.get("staff_ai_owner") != owner_sig:
+        st.session_state["staff_ai_owner"] = owner_sig
+        st.session_state["staff_ai_messages"] = []
+        st.session_state["staff_ai_gemini_contents"] = []
+        st.session_state["staff_ai_open"] = False
+
+    if LOGO_URI:
+        st.markdown(
+            f"<style>"
+            f'[data-testid="stElementContainer"]:has(.pt-staff-fab-marker) + [data-testid="stElementContainer"] button::before {{'
+            f'content: ""; display: inline-block; width: 20px; height: 20px; '
+            f'background: #FFFFFF url("{LOGO_URI}") center / contain no-repeat; '
+            f'border-radius: 5px; margin-right: 8px; vertical-align: middle;'
+            f"}}"
+            f"</style>",
+            unsafe_allow_html=True,
+        )
+
+    is_open = bool(st.session_state.get("staff_ai_open"))
+    if not is_open:
+        st.markdown('<div class="pt-staff-fab-marker"></div>', unsafe_allow_html=True)
+        st.button(
+            "Prime Time AI Assistant",
+            key="staff_ai_open_btn",
+            on_click=_open_staff_ai_widget,
+        )
+        return
+
+    quota = staff_assistant.get_staff_daily_usage(role, agent_name or "Super Admin")
+    with st.container(border=True):
+        st.markdown('<div class="pt-staff-panel-marker"></div>', unsafe_allow_html=True)
+        h_left, h_clear, h_close = st.columns([6.4, 1.8, 1.2], vertical_alignment="center")
+        with h_left:
+            logo_tag = f'<img class="pt-staff-head-logo" src="{LOGO_URI}" alt="Prime Time">' if LOGO_URI else ""
+            st.markdown(
+                f'<div class="pt-staff-head">{logo_tag}'
+                f'<div><div class="pt-staff-head-title">Prime Time AI Assistant</div>'
+                f'<div class="pt-staff-head-sub">Read-Only &middot; {esc(display_name)} &middot; '
+                f'{quota["remaining"]}/{quota["limit"]} left today</div></div></div>',
+                unsafe_allow_html=True,
+            )
+        with h_clear:
+            st.button("Clear", key="staff_ai_clear_btn", on_click=_clear_staff_ai_chat, use_container_width=True)
+        with h_close:
+            st.button("×", key="staff_ai_close_btn", on_click=_close_staff_ai_widget, use_container_width=True)
+
+        msgs = list(st.session_state.get("staff_ai_messages") or [])
+        with st.container(height=290, border=False):
+            if not msgs:
+                st.caption(
+                    "Ask about upcoming bookings, properties, free slots, or customers"
+                    + (" (Super Admin: also agents, schedules, pending listings, counts & AI usage)." if role == "super_admin" else " in your assigned areas.")
+                )
+            for m in msgs:
+                css_cls = "pt-staff-msg-user" if m.get("role") == "user" else "pt-staff-msg-ai"
+                st.markdown(f'<div class="{css_cls}">{rich_text(m.get("content", ""))}</div>', unsafe_allow_html=True)
+
+        with st.form("staff_ai_form", clear_on_submit=True):
+            c_in, c_send = st.columns([4.2, 1.3], vertical_alignment="center")
+            with c_in:
+                user_q = st.text_input(
+                    "Ask Assistant",
+                    key="staff_ai_draft_input",
+                    label_visibility="collapsed",
+                    placeholder="Ask read-only question...",
+                )
+            with c_send:
+                sent_go = st.form_submit_button("Send", type="primary", use_container_width=True)
+
+        if sent_go and user_q.strip():
+            q_clean = user_q.strip()
+            msgs.append({"role": "user", "content": q_clean})
+            res = staff_assistant.run_staff_assistant_turn(
+                q_clean,
+                role=role,
+                agent_name=agent_name,
+                history_contents=st.session_state.get("staff_ai_gemini_contents") or [],
+            )
+            msgs.append({"role": "assistant", "content": res.get("reply", "")})
+            st.session_state["staff_ai_messages"] = msgs
+            st.session_state["staff_ai_gemini_contents"] = res.get("history_contents") or []
+            st.rerun()
 
 
 # ==============================================================================
@@ -1943,6 +2232,7 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
             st.rerun()
     with c2:
         if st.button("Log out", use_container_width=True):
+            _clear_staff_ai_session()
             st.session_state.pop("admin_agent", None)
             st.rerun()
 
@@ -2121,6 +2411,8 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
 
     with tab_sa_ai_usage:
         _render_super_admin_ai_usage_tab()
+
+    _render_staff_ai_widget(role="super_admin", display_name=OWNER_ACCOUNT, agent_name="")
 
 
 # ==============================================================================
