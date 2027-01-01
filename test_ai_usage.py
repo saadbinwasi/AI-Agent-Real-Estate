@@ -49,6 +49,7 @@ def _snapshot_real_files() -> Dict[Path, str]:
         BASE_DIR / "followups.csv",
         BASE_DIR / "followup_log.csv",
         BASE_DIR / "ai_usage_log.jsonl",
+        BASE_DIR / "ai_exchange_rate.json",
     ]
     real_chat_dir = BASE_DIR / "chat_logs"
     if real_chat_dir.exists():
@@ -93,6 +94,7 @@ def main() -> int:
 
     orig_log = ai_usage.AI_USAGE_LOG
     orig_pricing = ai_usage.AI_PRICING_PATH
+    orig_rate = ai_usage.AI_EXCHANGE_RATE_PATH
     orig_chat_dir = chat_log.CHAT_DIR
     orig_agents_csv = agent.AGENTS_CSV
     orig_props_csv = agent.PROPERTIES_CSV
@@ -101,6 +103,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory() as td:
             tmp = Path(td)
             tmp_log = tmp / "ai_usage_log.jsonl"
+            tmp_rate = tmp / "ai_exchange_rate.json"
             tmp_chats = tmp / "chat_logs"
             tmp_chats.mkdir()
             tmp_agents = tmp / "agents.csv"
@@ -120,6 +123,7 @@ def main() -> int:
             )
 
             ai_usage.AI_USAGE_LOG = tmp_log
+            ai_usage.AI_EXCHANGE_RATE_PATH = tmp_rate
             chat_log.CHAT_DIR = tmp_chats
             agent.AGENTS_CSV = tmp_agents
             agent.PROPERTIES_CSV = tmp_props
@@ -365,9 +369,174 @@ def main() -> int:
                 and 'usage_source="slack"' in slack_src
                 and "usage_chat_id=slack_chat_id" in slack_src,
             )
+
+            # 10. Mocked HTTP USD->PKR auto fetch once/day, 3s timeout, stale cache & config fallbacks
+            fx_ign = subprocess.run(["git", "check-ignore", "-q", "ai_exchange_rate.json"], cwd=BASE_DIR)
+            captured_reqs: List[tuple[str, Any]] = []
+            orig_urlopen = ai_usage.urllib.request.urlopen
+
+            class _FakeHttpResp:
+                def __init__(self, payload: bytes):
+                    self._payload = payload
+
+                def __enter__(self) -> "_FakeHttpResp":
+                    return self
+
+                def __exit__(self, *_a: Any) -> None:
+                    return None
+
+                def read(self) -> bytes:
+                    return self._payload
+
+            def _mock_urlopen_ok(req: Any, timeout: Any = None) -> _FakeHttpResp:
+                url = req.full_url if hasattr(req, "full_url") else str(req)
+                captured_reqs.append((url, timeout))
+                return _FakeHttpResp(json.dumps({"result": "success", "rates": {"PKR": 279.25}}).encode("utf-8"))
+
+            day1 = datetime(2027, 1, 2, 10, 0, 0, tzinfo=TZ)
+            day2 = datetime(2027, 1, 3, 10, 0, 0, tzinfo=TZ)
+
+            # No cache + failing network -> fallback cleanly to ai_pricing.json (276.13)
+            def _mock_urlopen_fail(req: Any, timeout: Any = None) -> Any:
+                captured_reqs.append(("fail", timeout))
+                raise TimeoutError("timed out")
+
+            ai_usage.urllib.request.urlopen = _mock_urlopen_fail
+            try:
+                fb_info = ai_usage.resolve_usd_to_pkr(now=day1)
+            finally:
+                ai_usage.urllib.request.urlopen = orig_urlopen
+
+            # Successful fetch on day1 -> cached; second call same day does NOT refetch
+            ai_usage.urllib.request.urlopen = _mock_urlopen_ok
+            try:
+                r1 = ai_usage.resolve_usd_to_pkr(now=day1)
+                r2 = ai_usage.resolve_usd_to_pkr(now=day1)
+            finally:
+                ai_usage.urllib.request.urlopen = orig_urlopen
+
+            # Failing fetch on day2 -> falls back to last saved cached rate (279.25)
+            ai_usage.urllib.request.urlopen = _mock_urlopen_fail
+            try:
+                r3 = ai_usage.resolve_usd_to_pkr(now=day2)
+            finally:
+                ai_usage.urllib.request.urlopen = orig_urlopen
+
+            ok_calls = [u for u in captured_reqs if u[0] == "https://open.er-api.com/v6/latest/USD"]
+            check(
+                "USD->PKR auto rate fetches <= once/day with 3s timeout, caches, and falls back safely",
+                fx_ign.returncode == 0
+                and "ai_exchange_rate.json" in docker_ign
+                and abs(float(fb_info["rate"]) - 276.13) < 1e-6
+                and fb_info["mode"] == "config_fallback"
+                and len(ok_calls) == 1
+                and ok_calls[0][1] == 3
+                and abs(float(r1["rate"]) - 279.25) < 1e-6
+                and r2["mode"] == "auto_cached_today"
+                and abs(float(r3["rate"]) - 279.25) < 1e-6
+                and r3["mode"] == "auto_stale_cache"
+                and "resolve_usd_to_pkr" not in app_src
+                and "resolve_usd_to_pkr" not in slack_src,
+            )
+
+            # 11. Manual Super Admin override validation + switch back to Auto
+            bad_zero = ai_usage.set_manual_exchange_rate("0")
+            bad_neg = ai_usage.set_manual_exchange_rate("-5")
+            bad_txt = ai_usage.set_manual_exchange_rate("abc")
+            good_man = ai_usage.set_manual_exchange_rate("282.5", now=day2)
+            man_active = ai_usage.resolve_usd_to_pkr(now=day2)
+            cleared = ai_usage.clear_manual_exchange_rate()
+            back_auto = ai_usage.resolve_usd_to_pkr(allow_fetch=False, now=day2)
+            check(
+                "Manual FX override rejects invalid values, overrides auto, and switches back cleanly",
+                bad_zero["status"] == "error"
+                and bad_neg["status"] == "error"
+                and bad_txt["status"] == "error"
+                and good_man["status"] == "success"
+                and man_active["is_manual"] is True
+                and abs(float(man_active["rate"]) - 282.5) < 1e-6
+                and cleared["status"] == "success"
+                and back_auto["is_manual"] is False
+                and abs(float(back_auto["rate"]) - 279.25) < 1e-6,
+            )
+
+            # 12. Multi-month Super Admin filter + Top 5 costly chats ordering + badge formatting
+            t_dec = datetime(2026, 12, 15, 11, 0, 0, tzinfo=TZ)
+            multi_rows = list(records_fixture) + [
+                {"timestamp": ai_usage.format_timestamp(t_dec), "chat_id": "CH-HAMZA", "model": "gemini-3.1-flash-lite", "source": "web_chat", "input_tokens": 2000, "output_tokens": 400, "cached_tokens": 0, "tokens_known": True},
+            ] + [
+                {"timestamp": ai_usage.format_timestamp(t_may), "chat_id": f"CH-H{i}", "model": "gemini-3.1-flash-lite", "source": "web_chat", "input_tokens": 100 * (i + 1), "output_tokens": 50, "cached_tokens": 0, "tokens_known": True}
+                for i in range(6)
+            ]
+            multi_chats = list(chats_fixture) + [
+                {"chat_id": f"CH-H{i}", "areas": ["Clifton"], "properties": ["109"], "messages": []}
+                for i in range(6)
+            ]
+            sa_dec = ai_usage.summarize_super_admin_usage(
+                month="2026-12", records=multi_rows, chats=multi_chats, agents=agents_list, prop_area_by_id={"109": "Clifton"}, pricing=cfg, usd_to_pkr=280.0
+            )
+            hamza_top = ai_usage.summarize_agent_usage(
+                "Hamza", records=multi_rows, chats=multi_chats, agents=agents_list, prop_area_by_id={"109": "Clifton"}, pricing=cfg, usd_to_pkr=280.0, now=t_may
+            )
+            b_unknown_tok = ai_usage.format_chat_usage_badge({"calls": 1, "total_tokens": 0, "has_unknown_tokens": True, "has_unknown_cost": True, "known_cost_calls": 0})
+            b_none = ai_usage.format_chat_usage_badge(None)
+            check(
+                "Month filter, Top 5 costliest chats ordering, and unknown token/cost badges behave accurately",
+                sa_dec["totals"]["total_tokens"] == 2400
+                and len(hamza_top["top_chats"]) == 5
+                and hamza_top["top_chats"][0]["usd"] >= hamza_top["top_chats"][-1]["usd"]
+                and b_unknown_tok["tokens_text"] == "tokens unknown"
+                and b_unknown_tok["cost_text"] == "cost unknown"
+                and b_none["cost_text"] == "No tracked usage yet",
+            )
+
+            # 13. admin.py UI wiring + ExchangeRate-API attribution + Estimated labels + card HTML rendering
+            admin_src = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
+            ast.parse(admin_src)
+            admin_ns: Dict[str, Any] = {}
+            admin_tree = ast.parse(admin_src)
+            for node in admin_tree.body:
+                if isinstance(node, ast.FunctionDef) and node.name in ("render_chat_card", "_rate_attribution_line"):
+                    admin_ns["esc"] = lambda x: str(x)
+                    admin_ns["chat_title"] = lambda c: c.get("customer_name") or "Guest"
+                    admin_ns["short_time"] = lambda ts: str(ts)[5:16]
+                    admin_ns["format_chat_usage_badge"] = ai_usage.format_chat_usage_badge
+                    admin_ns["now_karachi"] = ai_usage.now_karachi
+                    admin_ns["EXCHANGE_RATE_ATTRIBUTION_URL"] = ai_usage.EXCHANGE_RATE_ATTRIBUTION_URL
+                    exec(compile(ast.Module(body=[node], type_ignores=[]), "admin.py", "exec"), admin_ns)
+            card_known = admin_ns["render_chat_card"](
+                {"chat_id": "CH-1", "customer_name": "Sara", "message_count": 2, "properties": ["109"]},
+                "read",
+                False,
+                usage_info={"calls": 1, "total_tokens": 1200, "usd": 0.0005, "pkr": 0.14, "known_cost_calls": 1, "has_unknown_cost": False, "has_unknown_tokens": False},
+            )
+            card_unknown = admin_ns["render_chat_card"](
+                {"chat_id": "CH-2", "customer_name": "Bilal", "message_count": 2, "properties": []},
+                "read",
+                False,
+                usage_info={"calls": 1, "total_tokens": 0, "usd": 0.0, "pkr": 0.0, "known_cost_calls": 0, "has_unknown_cost": True, "has_unknown_tokens": True},
+            )
+            rate_line = admin_ns["_rate_attribution_line"]({"rate": 279.25, "date": "2027-01-02", "is_manual": False})
+            check(
+                "admin.py wires Conversations badges, Agent & Super Admin AI Usage tabs, Estimated & ExchangeRate-API link",
+                '"AI Usage"' in admin_src
+                and "_render_agent_ai_usage_tab" in admin_src
+                and "_render_super_admin_ai_usage_tab" in admin_src
+                and "PKR approx. at rate 279.25, 2027-01-02" in rate_line
+                and "Rates by ExchangeRate-API" in rate_line
+                and "https://www.exchangerate-api.com" in rate_line
+                and "Estimated $0.0005" in card_known
+                and "tokens unknown" in card_unknown
+                and "cost unknown" in card_unknown
+                and "<b>Estimated</b>" in admin_src
+                and "Switch back to Auto" in admin_src
+                and "Top 5 Most Costly Chats" in admin_src
+                and admin_src.count("Pending Listings (") >= 2,
+            )
     finally:
         ai_usage.AI_USAGE_LOG = orig_log
         ai_usage.AI_PRICING_PATH = orig_pricing
+        ai_usage.AI_EXCHANGE_RATE_PATH = orig_rate
         chat_log.CHAT_DIR = orig_chat_dir
         agent.AGENTS_CSV = orig_agents_csv
         agent.PROPERTIES_CSV = orig_props_csv

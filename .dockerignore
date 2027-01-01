@@ -10,3 +10,4 @@ chat_logs/
 listings_data/
 uploads/
 ai_usage_log.jsonl
+ai_exchange_rate.json

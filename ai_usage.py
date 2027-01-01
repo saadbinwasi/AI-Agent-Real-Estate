@@ -9,13 +9,16 @@ from __future__ import annotations
 
 import contextvars
 import json
+import math
 import os
 import re
+import tempfile
 import threading
+import urllib.request
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 try:
@@ -29,12 +32,17 @@ import chat_log
 BASE_DIR = Path(__file__).resolve().parent
 AI_PRICING_PATH = BASE_DIR / "ai_pricing.json"
 AI_USAGE_LOG = BASE_DIR / "ai_usage_log.jsonl"
+AI_EXCHANGE_RATE_PATH = BASE_DIR / "ai_exchange_rate.json"
+EXCHANGE_RATE_API_URL = "https://open.er-api.com/v6/latest/USD"
+EXCHANGE_RATE_ATTRIBUTION_URL = "https://www.exchangerate-api.com"
+EXCHANGE_RATE_TIMEOUT_SECONDS = 3
 
 TIMEZONE = "Asia/Karachi"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 UNASSIGNED_LABEL = "Unassigned / Shared"
 
 _log_lock = threading.RLock()
+_rate_lock = threading.RLock()
 
 _usage_ctx: contextvars.ContextVar[Tuple[str, str]] = contextvars.ContextVar(
     "ai_usage_ctx",
@@ -192,6 +200,197 @@ def load_pricing_config(pricing_path: Optional[Path] = None) -> Dict[str, Any]:
     except Exception:
         pass
     return {"pricing_url": "", "usd_to_pkr": None, "models": {}}
+
+
+def _load_rate_state(rate_path: Optional[Path] = None) -> Dict[str, Any]:
+    path = rate_path or AI_EXCHANGE_RATE_PATH
+    with _rate_lock:
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+    return {}
+
+
+def _save_rate_state(state: Dict[str, Any], rate_path: Optional[Path] = None) -> None:
+    path = rate_path or AI_EXCHANGE_RATE_PATH
+    with _rate_lock:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(
+            dir=str(path.parent),
+            prefix=f".{path.stem}_",
+            suffix=".tmp",
+        )
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=2, ensure_ascii=True)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, path)
+        finally:
+            if tmp_path.exists():
+                tmp_path.unlink(missing_ok=True)
+
+
+def _fetch_usd_to_pkr_once() -> Optional[float]:
+    """Fetch latest USD->PKR rate from ExchangeRate-API with a 3s timeout; returns None on error."""
+    try:
+        req = urllib.request.Request(
+            EXCHANGE_RATE_API_URL,
+            headers={"User-Agent": "PrimeTimeProperties/1.0"},
+        )
+        with urllib.request.urlopen(req, timeout=EXCHANGE_RATE_TIMEOUT_SECONDS) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+        raw_pkr = (payload.get("rates") or {}).get("PKR")
+        rate = float(raw_pkr)
+        if math.isfinite(rate) and rate > 0:
+            return rate
+    except Exception:
+        pass
+    return None
+
+
+def resolve_usd_to_pkr(
+    allow_fetch: bool = True,
+    now: Optional[datetime] = None,
+    pricing_path: Optional[Path] = None,
+    rate_path: Optional[Path] = None,
+    fetcher: Optional[Callable[[], Optional[float]]] = None,
+) -> Dict[str, Any]:
+    """
+    Resolve active USD->PKR rate cleanly (dashboard only when allow_fetch=True; never during chat):
+      1. Manual Super Admin override (if active)
+      2. Today's cached auto rate (Asia/Karachi)
+      3. Fetch from open.er-api.com (timeout=3s, at most once/day) and cache
+      4. Last saved cached rate on failure
+      5. Fallback usd_to_pkr in ai_pricing.json
+    """
+    cur_now = now_karachi(now)
+    today_str = cur_now.strftime("%Y-%m-%d")
+    state = _load_rate_state(rate_path=rate_path)
+
+    manual_raw = state.get("manual_rate")
+    try:
+        if manual_raw is not None:
+            manual_val = float(manual_raw)
+            if math.isfinite(manual_val) and manual_val > 0:
+                return {
+                    "rate": manual_val,
+                    "mode": "manual",
+                    "date": str(state.get("manual_date") or today_str),
+                    "is_manual": True,
+                }
+    except (TypeError, ValueError):
+        pass
+
+    cached_val: Optional[float] = None
+    cached_date = str(state.get("date") or "").strip()
+    try:
+        if state.get("rate") is not None:
+            cand = float(state["rate"])
+            if math.isfinite(cand) and cand > 0:
+                cached_val = cand
+    except (TypeError, ValueError):
+        cached_val = None
+
+    if cached_val is not None and cached_date == today_str:
+        return {
+            "rate": cached_val,
+            "mode": "auto_cached_today",
+            "date": cached_date,
+            "is_manual": False,
+        }
+
+    if allow_fetch:
+        fetch_fn = fetcher or _fetch_usd_to_pkr_once
+        fetched = None
+        try:
+            fetched = fetch_fn()
+        except Exception:
+            fetched = None
+        if fetched is not None:
+            try:
+                f_val = float(fetched)
+                if math.isfinite(f_val) and f_val > 0:
+                    new_state = dict(state)
+                    new_state["rate"] = f_val
+                    new_state["date"] = today_str
+                    new_state["fetched_at"] = format_timestamp(cur_now)
+                    try:
+                        _save_rate_state(new_state, rate_path=rate_path)
+                    except Exception:
+                        pass
+                    return {
+                        "rate": f_val,
+                        "mode": "auto_fetched",
+                        "date": today_str,
+                        "is_manual": False,
+                    }
+            except (TypeError, ValueError):
+                pass
+
+    if cached_val is not None:
+        return {
+            "rate": cached_val,
+            "mode": "auto_stale_cache",
+            "date": cached_date or today_str,
+            "is_manual": False,
+        }
+
+    cfg = load_pricing_config(pricing_path=pricing_path)
+    cfg_val: Optional[float] = None
+    try:
+        if cfg.get("usd_to_pkr") is not None:
+            cand_cfg = float(cfg["usd_to_pkr"])
+            if math.isfinite(cand_cfg) and cand_cfg > 0:
+                cfg_val = cand_cfg
+    except (TypeError, ValueError):
+        cfg_val = None
+
+    return {
+        "rate": cfg_val,
+        "mode": "config_fallback",
+        "date": today_str,
+        "is_manual": False,
+    }
+
+
+def set_manual_exchange_rate(
+    value: Any,
+    now: Optional[datetime] = None,
+    rate_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Validate and save a Super Admin manual USD->PKR override rate (> 0)."""
+    raw_str = str(value or "").strip().replace(",", "")
+    if not raw_str:
+        return {"status": "error", "message": "Enter a positive numeric USD to PKR rate."}
+    try:
+        num = float(raw_str)
+    except ValueError:
+        return {"status": "error", "message": "USD to PKR rate must be a valid number."}
+    if not math.isfinite(num) or num <= 0:
+        return {"status": "error", "message": "USD to PKR rate must be greater than zero."}
+
+    cur_now = now_karachi(now)
+    date_str = cur_now.strftime("%Y-%m-%d")
+    state = _load_rate_state(rate_path=rate_path)
+    state["manual_rate"] = round(num, 4)
+    state["manual_date"] = date_str
+    state["manual_set_at"] = format_timestamp(cur_now)
+    _save_rate_state(state, rate_path=rate_path)
+    return {"status": "success", "rate": state["manual_rate"], "date": date_str}
+
+
+def clear_manual_exchange_rate(rate_path: Optional[Path] = None) -> Dict[str, Any]:
+    """Remove manual USD->PKR override and switch back to daily auto rate."""
+    state = _load_rate_state(rate_path=rate_path)
+    for k in ("manual_rate", "manual_date", "manual_set_at"):
+        state.pop(k, None)
+    _save_rate_state(state, rate_path=rate_path)
+    return {"status": "success", "message": "Switched back to automatic daily USD to PKR rate."}
 
 
 def get_model_rates(model: str, pricing: Optional[Dict[str, Any]] = None) -> Optional[Dict[str, float]]:
@@ -568,8 +767,69 @@ def summarize_agent_usage(
             "usd": avg_usd,
             "pkr": avg_pkr,
             "has_unknown_cost": any(b["has_unknown_cost"] for b in by_chat.values()),
+            "has_unknown_tokens": any(b["has_unknown_tokens"] for b in by_chat.values()),
         },
         "top_chats": top_chats,
+    }
+
+
+def format_tokens_display(bucket: Optional[Dict[str, Any]]) -> str:
+    """Format token count cleanly without pretending unknown embedding tokens are zero."""
+    if not bucket or int(bucket.get("calls", 0)) == 0:
+        return "0 tokens"
+    tot = int(bucket.get("total_tokens", 0))
+    has_unk = bool(bucket.get("has_unknown_tokens"))
+    if has_unk and tot == 0:
+        return "tokens unknown"
+    if has_unk:
+        return f"{tot:,} tokens (+ unknown)"
+    return f"{tot:,} tokens"
+
+
+def format_cost_display(
+    bucket: Optional[Dict[str, Any]],
+    *,
+    show_pkr: bool = True,
+) -> Tuple[str, str]:
+    """
+    Format Estimated USD and PKR cost strings cleanly.
+    Never returns '$0' or 'PKR 0' for unpriced or unknown-token calls.
+    """
+    if not bucket or int(bucket.get("calls", 0)) == 0:
+        return ("$0.00", "PKR 0.00" if show_pkr else "")
+    known_cost_calls = int(bucket.get("known_cost_calls", 0))
+    has_unk_cost = bool(bucket.get("has_unknown_cost"))
+    if has_unk_cost and known_cost_calls == 0:
+        return ("cost unknown", "cost unknown" if show_pkr else "")
+
+    usd = float(bucket.get("usd", 0.0))
+    pkr = float(bucket.get("pkr", 0.0))
+    suffix = " (+ unknown)" if has_unk_cost else ""
+    usd_str = f"Estimated ${usd:.4f}{suffix}"
+    pkr_str = f"PKR {pkr:,.2f}{suffix}" if show_pkr else ""
+    return (usd_str, pkr_str)
+
+
+def format_chat_usage_badge(usage_entry: Optional[Dict[str, Any]]) -> Dict[str, str]:
+    """Produce concise display strings for Conversations cards and headers."""
+    if not usage_entry or int(usage_entry.get("calls", 0)) == 0:
+        return {
+            "tokens_text": "0 tokens",
+            "cost_text": "No tracked usage yet",
+            "usd_text": "",
+            "pkr_text": "",
+        }
+    tok_text = format_tokens_display(usage_entry)
+    usd_str, pkr_str = format_cost_display(usage_entry, show_pkr=True)
+    if usd_str == "cost unknown":
+        cost_text = "cost unknown"
+    else:
+        cost_text = f"{usd_str} ({pkr_str})" if pkr_str else usd_str
+    return {
+        "tokens_text": tok_text,
+        "cost_text": cost_text,
+        "usd_text": usd_str,
+        "pkr_text": pkr_str,
     }
 
 
