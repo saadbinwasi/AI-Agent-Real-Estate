@@ -946,7 +946,23 @@ st.markdown(
         margin: 0 !important;
         padding: 0 !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+    /* Streamlit 1.67 renders st.container(border=True) as stVerticalBlock inside stLayoutWrapper */
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) {
+        align-items: stretch !important;
+    }
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"] {
+        display: flex !important;
+        flex-direction: column !important;
+        align-self: stretch !important;
+    }
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"],
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"]:has(.pt-buyer-card-marker) {
+        flex: 1 1 auto !important;
+        height: 100% !important;
+        display: flex !important;
+        flex-direction: column !important;
+    }
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) {
         background: #FFFFFF !important;
         border: 1px solid #E3E7ED !important;
         border-top: 3px solid #B08D57 !important;
@@ -955,15 +971,13 @@ st.markdown(
         margin: 6px 0 !important;
         overflow: hidden !important;
         box-shadow: 0 4px 16px rgba(15, 42, 74, 0.06) !important;
+        flex: 1 1 auto !important;
         height: 100% !important;
         display: flex !important;
         flex-direction: column !important;
-        justify-content: space-between !important;
-    }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) > div > [data-testid="stVerticalBlock"] {
         gap: 0.5rem !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) [data-testid="stMarkdownContainer"] {
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) [data-testid="stMarkdownContainer"] {
         width: 100% !important;
     }
     @media (min-width: 701px) {
@@ -1046,7 +1060,7 @@ st.markdown(
         font-weight: 800;
         color: #0F2A4A;
         line-height: 1.25;
-        margin: 2px 0 3px 0;
+        margin: 10px 0 4px 0;
     }
     .pt-card-subline {
         font-size: 0.85rem;
@@ -1090,14 +1104,17 @@ st.markdown(
         margin: 0 0 4px 0;
         box-sizing: border-box;
     }
-    .pt-card-btn-spacer {
-        min-height: 40px;
-        height: 40px;
-        width: 100%;
-        margin: 0;
-        box-sizing: border-box;
+    [data-testid="stElementContainer"]:has(.pt-hidden-btn-marker) {
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button {
+    [data-testid="stElementContainer"]:has(.pt-hidden-btn-marker) + [data-testid="stElementContainer"],
+    [data-testid="stElementContainer"][class*="st-key-view_photos_placeholder_"] {
+        visibility: hidden !important;
+        pointer-events: none !important;
+    }
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button {
         min-height: 40px !important;
         height: auto !important;
         padding: 6px 10px !important;
@@ -1107,9 +1124,9 @@ st.markdown(
         word-break: normal !important;
         line-height: 1.25 !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button [data-testid="stMarkdownContainer"],
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button p,
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button span {
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button [data-testid="stMarkdownContainer"],
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button p,
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button span {
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: clip !important;
@@ -1117,11 +1134,19 @@ st.markdown(
         line-height: 1.25 !important;
         margin: 0 !important;
     }
+    [data-testid="stElementContainer"]:has(.pt-zameen-wrap) {
+        margin-top: auto !important;
+    }
     .pt-zameen-wrap {
         text-align: center;
         margin-top: 4px;
         padding: 0;
         min-height: 22px;
+    }
+    .pt-zameen-placeholder {
+        visibility: hidden !important;
+        pointer-events: none !important;
+        user-select: none !important;
     }
     .pt-zameen-link {
         color: #8A6A3B !important;
@@ -1168,8 +1193,16 @@ st.markdown(
             flex: 1 1 100% !important;
             min-width: 0 !important;
         }
-        [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"],
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"]:has(.pt-buyer-card-marker),
+        [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) {
             height: auto !important;
+            flex: none !important;
+        }
+        [data-testid="stElementContainer"]:has(.pt-hidden-btn-marker) + [data-testid="stElementContainer"],
+        [data-testid="stElementContainer"][class*="st-key-view_photos_placeholder_"],
+        [data-testid="stElementContainer"]:has(.pt-zameen-placeholder) {
+            display: none !important;
         }
         .pt-card-meta-block { min-height: auto; }
         .pt-card-price { font-size: 1.06rem; }
@@ -2733,7 +2766,14 @@ def _render_single_buyer_card(
                 st.session_state["_gallery_last_pid"] = pid
                 st.rerun()
         else:
-            st.markdown('<div class="pt-card-btn-spacer" aria-hidden="true"></div>', unsafe_allow_html=True)
+            st.markdown('<span class="pt-hidden-btn-marker"></span>', unsafe_allow_html=True)
+            st.button(
+                "View Photos",
+                key=f"view_photos_placeholder_{msg_idx}_{pid}",
+                type="secondary",
+                disabled=True,
+                use_container_width=True,
+            )
 
         if book_clicked and not is_group_locked:
             covering = agent.agents_for_area(area) if area else []
@@ -2786,7 +2826,12 @@ def _render_single_buyer_card(
                 unsafe_allow_html=True,
             )
         else:
-            st.markdown('<div class="pt-zameen-wrap"></div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div class="pt-zameen-wrap pt-zameen-placeholder" aria-hidden="true">'
+                '<span class="pt-zameen-link">View on Zameen.com &#8599;</span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
 
         if st.session_state.get(warn_key):
             st.warning(st.session_state[warn_key])

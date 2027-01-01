@@ -289,7 +289,14 @@ def main() -> int:
             and "View on Zameen.com" in app_src
             and "View Photos" in app_src
             and "Book a Viewing" in app_src
-            and "pt-card-btn-spacer" in app_src
+            and "pt-card-btn-spacer" not in app_src
+            and "pt-hidden-btn-marker" in app_src
+            and "view_photos_placeholder_" in app_src
+            and "pt-zameen-placeholder" in app_src
+            and "margin-top: auto" in app_src
+            and "align-items: stretch" in app_src
+            and '[data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker)' not in app_src
+            and '[data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker)' in app_src
             and "text-overflow: clip" in app_src
             and "st.columns(2" not in card_fn_seg
             and card_fn_seg.index("book_card_") < card_fn_seg.index("view_photos_")
