@@ -271,6 +271,10 @@ def main() -> int:
         app_src = (BASE_DIR / "app.py").read_text(encoding="utf-8")
         admin_src = (BASE_DIR / "admin.py").read_text(encoding="utf-8")
         slack_src = (BASE_DIR / "slack_bot.py").read_text(encoding="utf-8")
+        card_fn_seg = ast.get_source_segment(
+            app_src,
+            next(n for n in ast.parse(app_src).body if isinstance(n, ast.FunctionDef) and n.name == "_render_single_buyer_card"),
+        ) or ""
         check(
             "Owner listing prompt isolated to Web app.py; buyer carousel, dialog gallery & Zameen link wired",
             "List My Property" not in inst_default
@@ -285,6 +289,10 @@ def main() -> int:
             and "View on Zameen.com" in app_src
             and "View Photos" in app_src
             and "Book a Viewing" in app_src
+            and "pt-card-btn-spacer" in app_src
+            and "text-overflow: clip" in app_src
+            and "st.columns(2" not in card_fn_seg
+            and card_fn_seg.index("book_card_") < card_fn_seg.index("view_photos_")
             and "@st.dialog(" in app_src
             and "on_dismiss=_clear_gallery_dialog" in app_src
             and "active_gallery_dialog" in app_src
