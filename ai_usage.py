@@ -40,13 +40,15 @@ EXCHANGE_RATE_TIMEOUT_SECONDS = 3
 TIMEZONE = "Asia/Karachi"
 TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 UNASSIGNED_LABEL = "Unassigned / Shared"
+SUPER_ADMIN_LABEL = "Super Admin"
+STAFF_ASSISTANT_SOURCE = "staff_assistant"
 
 _log_lock = threading.RLock()
 _rate_lock = threading.RLock()
 
-_usage_ctx: contextvars.ContextVar[Tuple[str, str]] = contextvars.ContextVar(
+_usage_ctx: contextvars.ContextVar[Tuple[str, str, str]] = contextvars.ContextVar(
     "ai_usage_ctx",
-    default=("", ""),
+    default=("", "", ""),
 )
 
 
@@ -68,21 +70,37 @@ def format_timestamp(now: Optional[datetime] = None) -> str:
 def get_usage_context() -> Tuple[str, str]:
     """Return current (source, chat_id) context tuple."""
     try:
-        return _usage_ctx.get()
+        src, cid, _staff = _usage_ctx.get()
+        return (src, cid)
     except Exception:
         return ("", "")
 
 
-def enter_usage_context(source: str = "", chat_id: str = "") -> contextvars.Token:
-    """Bind (source, chat_id) context and return reset token for try/finally blocks."""
+def get_usage_staff_user() -> str:
+    """Return current staff_user context string (agent name or 'Super Admin')."""
+    try:
+        _src, _cid, staff = _usage_ctx.get()
+        return staff
+    except Exception:
+        return ""
+
+
+def enter_usage_context(
+    source: str = "",
+    chat_id: str = "",
+    staff_user: str = "",
+) -> contextvars.Token:
+    """Bind (source, chat_id, staff_user) context and return reset token for try/finally blocks."""
     prev_source, prev_chat_id = get_usage_context()
+    prev_staff = get_usage_staff_user()
     new_source = str(source or prev_source or "").strip()
     new_chat_id = str(chat_id if chat_id != "" else prev_chat_id).strip()
-    return _usage_ctx.set((new_source, new_chat_id))
+    new_staff = str(staff_user if staff_user != "" else prev_staff).strip()
+    return _usage_ctx.set((new_source, new_chat_id, new_staff))
 
 
 def exit_usage_context(token: Optional[contextvars.Token]) -> None:
-    """Restore previous (source, chat_id) context safely."""
+    """Restore previous usage context safely."""
     if token is None:
         return
     try:
@@ -92,9 +110,9 @@ def exit_usage_context(token: Optional[contextvars.Token]) -> None:
 
 
 @contextmanager
-def usage_context(source: str = "", chat_id: str = "") -> Iterator[None]:
-    """Temporarily bind (source, chat_id) metadata for nested Gemini / RAG calls."""
-    token = enter_usage_context(source=source, chat_id=chat_id)
+def usage_context(source: str = "", chat_id: str = "", staff_user: str = "") -> Iterator[None]:
+    """Temporarily bind (source, chat_id, staff_user) metadata for nested Gemini / RAG calls."""
+    token = enter_usage_context(source=source, chat_id=chat_id, staff_user=staff_user)
     try:
         yield
     finally:
@@ -428,6 +446,7 @@ def log_gemini_usage(
     *,
     source: str = "",
     chat_id: str = "",
+    staff_user: str = "",
     is_embedding: bool = False,
     now: Optional[datetime] = None,
     log_path: Optional[Path] = None,
@@ -438,8 +457,10 @@ def log_gemini_usage(
     """
     try:
         ctx_source, ctx_chat_id = get_usage_context()
+        ctx_staff = get_usage_staff_user()
         clean_source = _sanitize_short_id(source or ctx_source or ("rag_embed" if is_embedding else "unknown"), max_len=40)
         clean_chat_id = _sanitize_short_id(chat_id if chat_id != "" else ctx_chat_id, max_len=64)
+        clean_staff = _sanitize_short_id(staff_user if staff_user != "" else ctx_staff, max_len=64)
         clean_model = _sanitize_short_id(model, max_len=80)
         tok = extract_usage_tokens(response, is_embedding=is_embedding)
 
@@ -453,6 +474,8 @@ def log_gemini_usage(
             "cached_tokens": tok["cached_tokens"],
             "tokens_known": bool(tok["tokens_known"]),
         }
+        if clean_staff:
+            record["staff_user"] = clean_staff
 
         target_path = log_path or AI_USAGE_LOG
         line = json.dumps(record, ensure_ascii=True, separators=(",", ":")) + "\n"
@@ -675,9 +698,10 @@ def summarize_chat_usage(
     usd_to_pkr: Optional[float] = None,
     log_path: Optional[Path] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """Aggregate usage & estimated cost per non-empty chat_id."""
+    """Aggregate usage & estimated cost per non-empty chat_id (customer chats only)."""
     cfg = pricing if pricing is not None else load_pricing_config()
-    rows = records if records is not None else load_usage_records(log_path=log_path)
+    raw_rows = records if records is not None else load_usage_records(log_path=log_path)
+    rows = [r for r in raw_rows if str(r.get("source", "")).strip() != STAFF_ASSISTANT_SOURCE]
     by_chat: Dict[str, Dict[str, Any]] = {}
     for rec in rows:
         cid = str(rec.get("chat_id", "")).strip()
@@ -716,7 +740,8 @@ def summarize_agent_usage(
 ) -> Dict[str, Any]:
     """Summarize Today, This Month, chat count, average/chat, and Top 5 costliest chats for one agent."""
     cfg = pricing if pricing is not None else load_pricing_config()
-    rows = records if records is not None else load_usage_records(log_path=log_path)
+    all_raw = records if records is not None else load_usage_records(log_path=log_path)
+    rows = [r for r in all_raw if str(r.get("source", "")).strip() != STAFF_ASSISTANT_SOURCE]
     owner_map = build_chat_owner_map(chats=chats, agents=agents, prop_area_by_id=prop_area_by_id)
     cur_now = now_karachi(now)
     today_prefix = cur_now.strftime("%Y-%m-%d")
@@ -849,7 +874,8 @@ def summarize_super_admin_usage(
     such that overall totals ALWAYS equal the exact sum of every row.
     """
     cfg = pricing if pricing is not None else load_pricing_config()
-    all_rows = records if records is not None else load_usage_records(log_path=log_path)
+    all_raw = records if records is not None else load_usage_records(log_path=log_path)
+    all_rows = [r for r in all_raw if str(r.get("source", "")).strip() != STAFF_ASSISTANT_SOURCE]
     all_agents = agent.load_agents() if agents is None else agents
     owner_map = build_chat_owner_map(chats=chats, agents=all_agents, prop_area_by_id=prop_area_by_id)
 
@@ -904,14 +930,174 @@ def summarize_super_admin_usage(
         totals["has_unknown_tokens"] = totals["has_unknown_tokens"] or b["has_unknown_tokens"]
 
     available_months = sorted(
-        {str(r.get("timestamp", "")).strip()[:7] for r in all_rows if len(str(r.get("timestamp", "")).strip()) >= 7},
+        {str(r.get("timestamp", "")).strip()[:7] for r in all_raw if len(str(r.get("timestamp", "")).strip()) >= 7},
         reverse=True,
     )
 
     return {
         "month": clean_month or "all",
         "available_months": available_months,
-        "tracking_started_at": get_tracking_started_at(all_rows),
+        "tracking_started_at": get_tracking_started_at(all_raw),
         "rows": rows_out,
         "totals": totals,
+    }
+
+
+def summarize_staff_assistant_usage(
+    *,
+    month: Optional[str] = None,
+    agent_name: Optional[str] = None,
+    records: Optional[List[Dict[str, Any]]] = None,
+    agents: Optional[List[Dict[str, Any]]] = None,
+    pricing: Optional[Dict[str, Any]] = None,
+    usd_to_pkr: Optional[float] = None,
+    now: Optional[datetime] = None,
+    log_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Summarize ONLY source=='staff_assistant' Gemini calls cleanly without touching customer chats.
+    Produces per-agent rows + a 'Super Admin' row whose sum equals assistant totals.
+    """
+    cfg = pricing if pricing is not None else load_pricing_config()
+    all_raw = records if records is not None else load_usage_records(log_path=log_path)
+    assist_rows = [r for r in all_raw if str(r.get("source", "")).strip() == STAFF_ASSISTANT_SOURCE]
+    all_agents = agent.load_agents() if agents is None else agents
+
+    clean_month = str(month or "").strip()
+    if clean_month and clean_month.lower() != "all":
+        filtered_rows = [r for r in assist_rows if str(r.get("timestamp", "")).strip().startswith(clean_month)]
+    else:
+        filtered_rows = list(assist_rows)
+
+    row_buckets: Dict[str, Dict[str, Any]] = {}
+    name_lookup: Dict[str, str] = {}
+    for ag in all_agents:
+        ag_name = str(ag.get("agent_name", "")).strip()
+        if ag_name and ag_name not in row_buckets:
+            row_buckets[ag_name] = {**_empty_bucket(), "owner": ag_name}
+            name_lookup[ag_name.lower()] = ag_name
+    row_buckets[SUPER_ADMIN_LABEL] = {**_empty_bucket(), "owner": SUPER_ADMIN_LABEL}
+    name_lookup[SUPER_ADMIN_LABEL.lower()] = SUPER_ADMIN_LABEL
+    name_lookup["super_admin"] = SUPER_ADMIN_LABEL
+
+    cur_now = now_karachi(now)
+    today_prefix = cur_now.strftime("%Y-%m-%d")
+    month_prefix = cur_now.strftime("%Y-%m")
+    target_agent = str(agent_name or "").strip().lower()
+    agent_today = _empty_bucket()
+    agent_month = _empty_bucket()
+
+    for rec in filtered_rows:
+        raw_staff = str(rec.get("staff_user", "")).strip()
+        owner = name_lookup.get(raw_staff.lower(), SUPER_ADMIN_LABEL)
+        _accumulate_record(row_buckets[owner], rec, cfg, usd_to_pkr)
+
+        if target_agent and owner.lower() == target_agent:
+            ts = str(rec.get("timestamp", "")).strip()
+            if ts.startswith(today_prefix):
+                _accumulate_record(agent_today, rec, cfg, usd_to_pkr)
+            if ts.startswith(month_prefix):
+                _accumulate_record(agent_month, rec, cfg, usd_to_pkr)
+
+    ordered_keys = [k for k in row_buckets if k != SUPER_ADMIN_LABEL] + [SUPER_ADMIN_LABEL]
+    rows_out: List[Dict[str, Any]] = []
+    totals = _empty_bucket()
+    for key in ordered_keys:
+        b = row_buckets[key]
+        rows_out.append(b)
+        for field in (
+            "input_tokens",
+            "output_tokens",
+            "cached_tokens",
+            "total_tokens",
+            "known_token_calls",
+            "unknown_token_calls",
+            "known_cost_calls",
+            "unknown_cost_calls",
+            "calls",
+        ):
+            totals[field] += b[field]
+        totals["usd"] += b["usd"]
+        totals["pkr"] += b["pkr"]
+        totals["has_unknown_cost"] = totals["has_unknown_cost"] or b["has_unknown_cost"]
+        totals["has_unknown_tokens"] = totals["has_unknown_tokens"] or b["has_unknown_tokens"]
+
+    agent_bucket = row_buckets.get(name_lookup.get(target_agent, ""), _empty_bucket()) if target_agent else None
+    return {
+        "month": clean_month or "all",
+        "rows": rows_out,
+        "totals": totals,
+        "agent_bucket": agent_bucket,
+        "agent_today": agent_today,
+        "agent_this_month": agent_month,
+    }
+
+
+def summarize_combined_usage(
+    *,
+    month: Optional[str] = None,
+    records: Optional[List[Dict[str, Any]]] = None,
+    chats: Optional[List[Dict[str, Any]]] = None,
+    agents: Optional[List[Dict[str, Any]]] = None,
+    prop_area_by_id: Optional[Dict[str, str]] = None,
+    pricing: Optional[Dict[str, Any]] = None,
+    usd_to_pkr: Optional[float] = None,
+    allow_fetch: bool = False,
+    log_path: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """
+    Combine customer-chat usage (source != 'staff_assistant') and AI Assistant usage
+    (source == 'staff_assistant') cleanly with zero double-counting.
+    """
+    cfg = pricing if pricing is not None else load_pricing_config()
+    fx = usd_to_pkr
+    if fx is None:
+        fx = resolve_usd_to_pkr(allow_fetch=allow_fetch).get("rate")
+    all_raw = records if records is not None else load_usage_records(log_path=log_path)
+    chat_summary = summarize_super_admin_usage(
+        month=month,
+        records=all_raw,
+        chats=chats,
+        agents=agents,
+        prop_area_by_id=prop_area_by_id,
+        pricing=cfg,
+        usd_to_pkr=fx,
+    )
+    assist_summary = summarize_staff_assistant_usage(
+        month=month,
+        records=all_raw,
+        agents=agents,
+        pricing=cfg,
+        usd_to_pkr=fx,
+    )
+
+    c_tot = chat_summary["totals"]
+    a_tot = assist_summary["totals"]
+    combined = {**_empty_bucket(), "chat_count": c_tot["chat_count"]}
+    for field in (
+        "input_tokens",
+        "output_tokens",
+        "cached_tokens",
+        "total_tokens",
+        "known_token_calls",
+        "unknown_token_calls",
+        "known_cost_calls",
+        "unknown_cost_calls",
+        "calls",
+    ):
+        combined[field] = c_tot[field] + a_tot[field]
+    combined["usd"] = c_tot["usd"] + a_tot["usd"]
+    combined["pkr"] = c_tot["pkr"] + a_tot["pkr"]
+    combined["has_unknown_cost"] = c_tot["has_unknown_cost"] or a_tot["has_unknown_cost"]
+    combined["has_unknown_tokens"] = c_tot["has_unknown_tokens"] or a_tot["has_unknown_tokens"]
+
+    return {
+        "month": clean_month if (clean_month := str(month or "").strip()) else "all",
+        "tracking_started_at": chat_summary["tracking_started_at"],
+        "usd_to_pkr": fx,
+        "chat_summary": chat_summary,
+        "assistant_summary": assist_summary,
+        "chat_totals": c_tot,
+        "assistant_totals": a_tot,
+        "combined_totals": combined,
     }
