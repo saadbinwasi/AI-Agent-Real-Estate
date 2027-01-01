@@ -1104,12 +1104,15 @@ st.markdown(
         margin: 0 0 4px 0;
         box-sizing: border-box;
     }
-    .pt-card-btn-spacer {
-        min-height: 40px;
-        height: 40px;
-        width: 100%;
-        margin: 0;
-        box-sizing: border-box;
+    [data-testid="stElementContainer"]:has(.pt-hidden-btn-marker) {
+        display: none !important;
+        margin: 0 !important;
+        padding: 0 !important;
+    }
+    [data-testid="stElementContainer"]:has(.pt-hidden-btn-marker) + [data-testid="stElementContainer"],
+    [data-testid="stElementContainer"][class*="st-key-view_photos_placeholder_"] {
+        visibility: hidden !important;
+        pointer-events: none !important;
     }
     [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button {
         min-height: 40px !important;
@@ -1139,6 +1142,11 @@ st.markdown(
         margin-top: 4px;
         padding: 0;
         min-height: 22px;
+    }
+    .pt-zameen-placeholder {
+        visibility: hidden !important;
+        pointer-events: none !important;
+        user-select: none !important;
     }
     .pt-zameen-link {
         color: #8A6A3B !important;
@@ -1190,6 +1198,11 @@ st.markdown(
         [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) {
             height: auto !important;
             flex: none !important;
+        }
+        [data-testid="stElementContainer"]:has(.pt-hidden-btn-marker) + [data-testid="stElementContainer"],
+        [data-testid="stElementContainer"][class*="st-key-view_photos_placeholder_"],
+        [data-testid="stElementContainer"]:has(.pt-zameen-placeholder) {
+            display: none !important;
         }
         .pt-card-meta-block { min-height: auto; }
         .pt-card-price { font-size: 1.06rem; }
@@ -2753,7 +2766,14 @@ def _render_single_buyer_card(
                 st.session_state["_gallery_last_pid"] = pid
                 st.rerun()
         else:
-            st.markdown('<div class="pt-card-btn-spacer" aria-hidden="true"></div>', unsafe_allow_html=True)
+            st.markdown('<span class="pt-hidden-btn-marker"></span>', unsafe_allow_html=True)
+            st.button(
+                "View Photos",
+                key=f"view_photos_placeholder_{msg_idx}_{pid}",
+                type="secondary",
+                disabled=True,
+                use_container_width=True,
+            )
 
         if book_clicked and not is_group_locked:
             covering = agent.agents_for_area(area) if area else []
@@ -2806,7 +2826,12 @@ def _render_single_buyer_card(
                 unsafe_allow_html=True,
             )
         else:
-            st.markdown('<div class="pt-zameen-wrap"></div>', unsafe_allow_html=True)
+            st.markdown(
+                '<div class="pt-zameen-wrap pt-zameen-placeholder" aria-hidden="true">'
+                '<span class="pt-zameen-link">View on Zameen.com &#8599;</span>'
+                '</div>',
+                unsafe_allow_html=True,
+            )
 
         if st.session_state.get(warn_key):
             st.warning(st.session_state[warn_key])
