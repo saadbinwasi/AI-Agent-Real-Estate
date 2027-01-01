@@ -577,6 +577,13 @@ st.markdown(
         margin-top: 3px;
         padding-bottom: 2px;
     }
+    .pt-staff-thread {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+        width: 100%;
+        padding-bottom: 4px;
+    }
     .pt-staff-msg-user {
         display: block;
         box-sizing: border-box;
@@ -584,7 +591,7 @@ st.markdown(
         color: #FFFFFF;
         border-radius: 12px 12px 3px 12px;
         padding: 10px 13px;
-        margin: 0 0 2px 28px;
+        margin: 0 0 0 28px;
         font-size: 0.82rem;
         line-height: 1.48;
         overflow-wrap: anywhere;
@@ -601,7 +608,7 @@ st.markdown(
         border: 1px solid #E3E7ED;
         border-radius: 12px 12px 12px 3px;
         padding: 10px 13px;
-        margin: 0 28px 2px 0;
+        margin: 0 28px 0 0;
         font-size: 0.82rem;
         line-height: 1.48;
         overflow-wrap: anywhere;
@@ -2412,11 +2419,14 @@ def _render_staff_ai_widget(role: str, display_name: str, agent_name: str = "") 
                                 use_container_width=False,
                             ):
                                 _queue_staff_ai_question(chip_q)
-                for m in msgs:
-                    css_cls = "pt-staff-msg-user" if m.get("role") == "user" else "pt-staff-msg-ai"
-                    st.markdown(f'<div class="{css_cls}">{rich_text(m.get("content", ""))}</div>', unsafe_allow_html=True)
-                if is_busy:
-                    st.markdown('<div class="pt-staff-msg-ai pt-staff-typing">Typing...</div>', unsafe_allow_html=True)
+                if msgs or is_busy:
+                    bubbles_html: List[str] = []
+                    for m in msgs:
+                        css_cls = "pt-staff-msg-user" if m.get("role") == "user" else "pt-staff-msg-ai"
+                        bubbles_html.append(f'<div class="{css_cls}">{rich_text(m.get("content", ""))}</div>')
+                    if is_busy:
+                        bubbles_html.append('<div class="pt-staff-msg-ai pt-staff-typing">Typing...</div>')
+                    st.markdown(f'<div class="pt-staff-thread">{"".join(bubbles_html)}</div>', unsafe_allow_html=True)
 
             with st.container(key="staff_ai_input_bar", border=False):
                 with st.form("staff_ai_form", clear_on_submit=True):
