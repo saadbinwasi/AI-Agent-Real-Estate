@@ -1,0 +1,16 @@
+{
+  "pricing_url": "https://ai.google.dev/gemini-api/docs/pricing",
+  "usd_to_pkr": 276.13,
+  "models": {
+    "gemini-3.1-flash-lite": {
+      "input_per_1m": 0.25,
+      "output_per_1m": 1.50,
+      "cached_per_1m": 0.025
+    },
+    "gemini-embedding-001": {
+      "input_per_1m": 0.15,
+      "output_per_1m": 0.0,
+      "cached_per_1m": 0.0
+    }
+  }
+}

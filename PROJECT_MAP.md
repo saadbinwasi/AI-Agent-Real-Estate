@@ -6,7 +6,7 @@
 
 ## 9. Current Git State
 - **Branch:** `dev`
-- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1), `f1d7dd7` (Listings Part 2), `d080673` (Hybrid Review Part 1), `9b24c05` (Hybrid Review Part 2), `80e6404` (Buyer Cards Part 1), `1946185` (Buyer Cards Part 2), `68c9784` (Buyer Cards Part 3), `94fb9c7` (Card Flow Fix 1), `9cdf7ea` (Card Flow Fix 2), `3a71c0a` (Agent Property Edit Part 1), `ccfe077` (Agent Property Edit Part 2), `4ec0c44` (Checkpoint a: in-table `Edit` dialog), `6e481a0` (Checkpoint b: agents add properties), `9204224` (Status & Zameen Part 1), `de26ca2` (Status & Zameen Part 2), `216daac` (Card Button Stack), `47f220a` (Flex Card Stretch Part 1), plus Equal-Height Structural Placeholders Part 2 (`app.py` removing fixed `.pt-card-btn-spacer` in favor of hidden non-clickable `view_photos_placeholder_` button & `.pt-zameen-placeholder`, collapsed cleanly on `<=700px` mobile)
+- **Recent checkpoints:** `868e37d` (Part A backend), `2501059` (Part B UI/auth/CI), `cf4200d` (Part C executive Super Admin dashboard), `250d948` (Docs: single-URL `:8501/admin`), `a5427ad` (Part D Super Admin Panel cleanup), `e2ef19a` (Listings Part 1), `f1d7dd7` (Listings Part 2), `d080673` (Hybrid Review Part 1), `9b24c05` (Hybrid Review Part 2), `80e6404` (Buyer Cards Part 1), `1946185` (Buyer Cards Part 2), `68c9784` (Buyer Cards Part 3), `94fb9c7` (Card Flow Fix 1), `9cdf7ea` (Card Flow Fix 2), `3a71c0a` (Agent Property Edit Part 1), `ccfe077` (Agent Property Edit Part 2), `4ec0c44` (Checkpoint a: in-table `Edit` dialog), `6e481a0` (Checkpoint b: agents add properties), `9204224` (Status & Zameen Part 1), `de26ca2` (Status & Zameen Part 2), `216daac` (Card Button Stack), `47f220a` (Flex Card Stretch Part 1), `9f34c72` (Equal-height placeholders + price gap), plus AI usage logging backend (`ai_pricing.json`, `ai_usage.py`, call-site hooks, `test_ai_usage.py`)
 - **Remote:** `https://github.com/saadbinwasi/AI-Agent-Real-Estate.git`
 
 ---
@@ -33,6 +33,7 @@
 - `chat_log.py` — Saves/loads per-conversation JSON files in `chat_logs/` and computes area tags.
 - `followups.py` — Shared follow-up eligibility rules (6h inactivity), quiet hours (`08:00–22:00`), queue storage (`followups.csv`), sanitization, and audit logging (`followup_log.csv`).
 - `followup_worker.py` — Background worker (`--once` or 5-minute loop) that drafts follow-ups with Gemini and delivers approved Slack follow-ups via DM.
+- `ai_usage.py` & `ai_pricing.json` — Central Gemini API model rates (`gemini-3.1-flash-lite`, `gemini-embedding-001` + fallback `usd_to_pkr`), file-locked (`RLock` + `fcntl.flock`) metadata logger to gitignored `ai_usage_log.jsonl`, unknown-token handling for embeddings, and single-owner chat attribution (`"Unassigned / Shared"` for shared/uncovered chats).
 
 ### Packaging, Config, Docs & Utilities
 - `pyproject.toml`, `uv.lock`, `.python-version` (`3.14`) — Dependency specification and lockfile.
@@ -58,6 +59,7 @@
 - `test_desk_server.py` — Live HTTP + stdio MCP server integration tests.
 - `test_rag.py`, `test_rag_hybrid.py` — Offline tests for keyword & hybrid FAQ search.
 - `test_retry.py` — Offline tests for `call_gemini_with_retry`.
+- `test_ai_usage.py` — Offline tests for `ai_usage.py`, `ai_pricing.json`, thinking+cached token logging, missing embedding tokens (`unknown`), unknown model rates (`cost unknown`), fail-safe logging, and single-owner vs `"Unassigned / Shared"` attribution.
 - `test_tools.py` — Tool-calling evaluation runner against `tool_tests.csv`.
 
 ---
@@ -99,7 +101,7 @@
 - `clean_reply(text)` — Strips markdown formatting from replies. Called by `app.py`, `slack_bot.py`, `brain.py`.
 - `format_tool_result(tool_name, result)` — One-line tool summary. Called by `app.py`, `brain.py`.
 - `is_connection_error(exc)` — Detects transient network errors. Called by `call_gemini_with_retry`, `app.py`, `slack_bot.py`.
-- `call_gemini_with_retry(client, model, contents, config, max_retries, initial_delay)` — Retries Gemini API calls with backoff. Called by `app.py`, `slack_bot.py`, `followup_worker.py`, `brain.py`.
+- `call_gemini_with_retry(client, model, contents, config, max_retries, initial_delay, usage_source, usage_chat_id)` — Retries Gemini API calls with backoff and logs token usage safely via `ai_usage.log_gemini_usage`. Called by `app.py`, `slack_bot.py`, `followup_worker.py`, `brain.py`.
 - `process_customer_message(...)` / `run_chat()` — CLI 5-turn Gemini loop and interactive terminal entrypoint.
 
 ### `app.py`
@@ -138,7 +140,11 @@
 
 ### `rag.py` & `rag_hybrid.py`
 - `rag.py`: `_tokens`, `load_chunks`, `keyword_search`, `fence_untrusted`, `search_faq`. Reads `property_docs/*.md`.
-- `rag_hybrid.py`: `_gemini_embed`, `_normalize`, `_dot`, `_key`, `_embed_text`, `_hash`, `_load_index`, `build_index`, `vector_scores`, `_rrf`, `hybrid_search`, `search_faq`. Reads `property_docs/*.md`, reads/writes `property_docs/.embeddings.json`.
+- `rag_hybrid.py`: `_gemini_embed` (logs embedding token usage to `ai_usage` with `is_embedding=True`), `_normalize`, `_dot`, `_key`, `_embed_text`, `_hash`, `_load_index`, `build_index`, `vector_scores`, `_rrf`, `hybrid_search`, `search_faq`. Reads `property_docs/*.md`, reads/writes `property_docs/.embeddings.json`.
+
+### `ai_usage.py`
+- Context & logging: `now_karachi`, `format_timestamp`, `usage_context`, `enter_usage_context`, `exit_usage_context`, `extract_usage_tokens` (adds `thoughts_token_count` to `output_tokens`; marks missing embedding token counts as unknown `None`/`tokens_known=False`), `load_pricing_config` (`ai_pricing.json`), `get_model_rates`, `log_gemini_usage` (`RLock` + `fcntl.flock` append to `ai_usage_log.jsonl`), `load_usage_records`, `get_tracking_started_at`.
+- Attribution & cost summaries: `calculate_record_cost` (returns `"cost unknown"` when rates or tokens are missing), `resolve_chat_owner` / `build_chat_owner_map` (single covering agent vs `"Unassigned / Shared"`), `summarize_chat_usage`, `summarize_agent_usage`, `summarize_super_admin_usage`.
 
 ### `listings.py`
 - Validation & image processing: `_validate_core_property_fields` + `validate_listing_payload` (`0` bathrooms allowed only for `plot`), `validate_zameen_url` (optional; blank clears, non-blank requires `https://` on `zameen.com` or subdomain), `_prepare_clean_image_variants` (JPG/PNG `<= 5 MB`, `Image.verify()`, `exif_transpose`, EXIF strip, `1600px` full + `800px` thumb under `uploads/<listing_id>/` or `uploads/<property_id>/`).

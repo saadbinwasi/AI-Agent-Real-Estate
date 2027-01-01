@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from rag import DOCS_DIR, MAX_QUERY_CHARS, TOP_K, fence_untrusted, keyword_search, load_chunks
+import ai_usage
 
 EMBED_MODEL = os.getenv("RAG_EMBED_MODEL", "gemini-embedding-001")
 EMBED_DIMS = 768                                    # smaller vectors: faster and smaller file, almost the same quality
@@ -55,6 +56,12 @@ def _gemini_embed(texts: List[str], task_type: str) -> List[List[float]]:
             model=EMBED_MODEL,
             contents=texts[i:i + 100],
             config=types.EmbedContentConfig(task_type=task_type, output_dimensionality=EMBED_DIMS),
+        )
+        ai_usage.log_gemini_usage(
+            model=EMBED_MODEL,
+            response=resp,
+            source="rag_embed",
+            is_embedding=True,
         )
         out.extend(list(e.values) for e in resp.embeddings)
     return out

@@ -36,6 +36,7 @@ import customer_memory
 import durable
 import followups
 import guards
+import ai_usage
 
 HISTORY_TTL_SECONDS = 48 * 3600
 EVENT_CLAIM_TTL_SECONDS = 7 * 86400
@@ -794,9 +795,16 @@ class SlackDeskBot:
                 temperature=0.2,
             )
 
+            slack_chat_id, slack_started_at = self.chat_sessions.get(conv_key, ("", ""))
+            if not slack_chat_id:
+                slack_chat_id = chat_log.new_chat_id()
+                slack_started_at = datetime.now().strftime(chat_log.TIME_FORMAT)
+                self.chat_sessions[conv_key] = (slack_chat_id, slack_started_at)
+
             turn_tools: List[Dict[str, Any]] = []
             turn_guard_blocked = False
             final_reply: Optional[str] = None
+            _usage_tok = ai_usage.enter_usage_context("slack", slack_chat_id)
             for _turn in range(MAX_TOOL_TURNS):
                 if profile_hint:
                     model_contents = list(working_contents)
@@ -813,8 +821,11 @@ class SlackDeskBot:
                         model=GEMINI_MODEL,
                         contents=model_contents,
                         config=config,
+                        usage_source="slack",
+                        usage_chat_id=slack_chat_id,
                     )
                 except Exception as exc:
+                    ai_usage.exit_usage_context(_usage_tok)
                     print(f"[Error] Gemini API request failed: {type(exc).__name__}", file=sys.stderr)
                     self._record_and_save_slack_chat(
                         conv_key,
@@ -867,6 +878,7 @@ class SlackDeskBot:
                                         )
                                     )
                                 except DeskServerUnavailableError:
+                                    ai_usage.exit_usage_context(_usage_tok)
                                     print(
                                         f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
                                         file=sys.stderr,
@@ -957,6 +969,7 @@ class SlackDeskBot:
                                         )
                                     )
                                 except DeskServerUnavailableError:
+                                    ai_usage.exit_usage_context(_usage_tok)
                                     print(
                                         f"[Error] Desk Server unavailable or token refused while calling '{fn_name}'.",
                                         file=sys.stderr,
@@ -1046,6 +1059,7 @@ class SlackDeskBot:
                             guard_blocked=turn_guard_blocked,
                             opted_out=opted_out,
                         )
+                        ai_usage.exit_usage_context(_usage_tok)
                         return confirm_reply
 
                     if has_mutating and response.candidates and response.candidates[0].content:
@@ -1070,6 +1084,8 @@ class SlackDeskBot:
                         guards.log_event("slack", user_id, "filter_output", "scrubbed", cleaned)
                 final_reply = cleaned
                 break
+
+            ai_usage.exit_usage_context(_usage_tok)
 
             if final_reply is None:
                 final_reply = (
