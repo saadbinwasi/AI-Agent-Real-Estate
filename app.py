@@ -1090,6 +1090,33 @@ st.markdown(
         margin: 0 0 4px 0;
         box-sizing: border-box;
     }
+    .pt-card-btn-spacer {
+        min-height: 40px;
+        height: 40px;
+        width: 100%;
+        margin: 0;
+        box-sizing: border-box;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button {
+        min-height: 40px !important;
+        height: auto !important;
+        padding: 6px 10px !important;
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        word-break: normal !important;
+        line-height: 1.25 !important;
+    }
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button [data-testid="stMarkdownContainer"],
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button p,
+    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button span {
+        white-space: normal !important;
+        overflow: visible !important;
+        text-overflow: clip !important;
+        word-break: normal !important;
+        line-height: 1.25 !important;
+        margin: 0 !important;
+    }
     .pt-zameen-wrap {
         text-align: center;
         margin-top: 4px;
@@ -2678,43 +2705,35 @@ def _render_single_buyer_card(
             unsafe_allow_html=True,
         )
 
+        book_clicked = st.button(
+            book_btn_label,
+            key=f"book_card_{msg_idx}_{pid}",
+            type="primary",
+            disabled=is_group_locked,
+            use_container_width=True,
+        )
+
         if has_photos:
-            b1, b2 = st.columns(2, gap="small")
-            with b1:
-                if st.button(
-                    "View Photos",
-                    key=f"view_photos_{msg_idx}_{pid}",
-                    type="secondary",
-                    use_container_width=True,
-                ):
-                    st.session_state["active_gallery_dialog"] = {
-                        "property_id": pid,
-                        "listing_id": lookup_id,
-                        "area": area,
-                        "type": ptype,
-                        "listing": listing,
-                        "listing_url": listing_url,
-                    }
-                    st.session_state["gallery_photo_idx"] = 0
-                    st.session_state["gallery_fullscreen"] = False
-                    st.session_state["_gallery_last_pid"] = pid
-                    st.rerun()
-            with b2:
-                book_clicked = st.button(
-                    book_btn_label,
-                    key=f"book_card_{msg_idx}_{pid}",
-                    type="primary",
-                    disabled=is_group_locked,
-                    use_container_width=True,
-                )
-        else:
-            book_clicked = st.button(
-                book_btn_label,
-                key=f"book_card_{msg_idx}_{pid}",
-                type="primary",
-                disabled=is_group_locked,
+            if st.button(
+                "View Photos",
+                key=f"view_photos_{msg_idx}_{pid}",
+                type="secondary",
                 use_container_width=True,
-            )
+            ):
+                st.session_state["active_gallery_dialog"] = {
+                    "property_id": pid,
+                    "listing_id": lookup_id,
+                    "area": area,
+                    "type": ptype,
+                    "listing": listing,
+                    "listing_url": listing_url,
+                }
+                st.session_state["gallery_photo_idx"] = 0
+                st.session_state["gallery_fullscreen"] = False
+                st.session_state["_gallery_last_pid"] = pid
+                st.rerun()
+        else:
+            st.markdown('<div class="pt-card-btn-spacer" aria-hidden="true"></div>', unsafe_allow_html=True)
 
         if book_clicked and not is_group_locked:
             covering = agent.agents_for_area(area) if area else []
