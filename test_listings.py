@@ -14,6 +14,7 @@ import re
 import shutil
 import tempfile
 import threading
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Dict, List
 from urllib.parse import urlparse
@@ -22,7 +23,9 @@ from PIL import Image
 
 import agent
 import brain
+import desk_server
 import durable
+import guards
 import listings
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -84,6 +87,9 @@ def main() -> int:
     orig_props = agent.PROPERTIES_CSV
     orig_agents = agent.AGENTS_CSV
     orig_slots = agent.AGENT_SLOTS_CSV
+    orig_viewings = agent.VIEWINGS_CSV
+    orig_alerts = agent.STAFF_ALERTS_LOG
+    orig_guard_log = guards.GUARD_LOG_FILE
     orig_data_dir = listings.LISTINGS_DATA_DIR
     orig_pending = listings.PENDING_LISTINGS_CSV
     orig_owners = listings.LISTING_OWNERS_CSV
@@ -96,9 +102,14 @@ def main() -> int:
         shutil.copy2(BASE_DIR / "properties.csv", tmp_dir / "properties.csv")
         shutil.copy2(BASE_DIR / "agents.csv", tmp_dir / "agents.csv")
         shutil.copy2(BASE_DIR / "agent_slots.csv", tmp_dir / "agent_slots.csv")
+        shutil.copy2(BASE_DIR / "viewings.csv", tmp_dir / "viewings.csv")
+        shutil.copy2(BASE_DIR / "staff_alerts.log", tmp_dir / "staff_alerts.log")
         agent.PROPERTIES_CSV = tmp_dir / "properties.csv"
         agent.AGENTS_CSV = tmp_dir / "agents.csv"
         agent.AGENT_SLOTS_CSV = tmp_dir / "agent_slots.csv"
+        agent.VIEWINGS_CSV = tmp_dir / "viewings.csv"
+        agent.STAFF_ALERTS_LOG = tmp_dir / "staff_alerts.log"
+        guards.GUARD_LOG_FILE = tmp_dir / "guard_log.csv"
         listings.LISTINGS_DATA_DIR = tmp_dir / "listings_data"
         listings.PENDING_LISTINGS_CSV = listings.LISTINGS_DATA_DIR / "pending_listings.csv"
         listings.LISTING_OWNERS_CSV = listings.LISTINGS_DATA_DIR / "listing_owners.csv"
@@ -805,6 +816,9 @@ def main() -> int:
                     "edit_beds_109": "5",
                     "edit_baths_109": "4",
                     "edit_size_109": "2000",
+                    "edit_status_109": "booked",
+                    "edit_zameen_109": "https://www.zameen.com/Property/109.html",
+                    "edit_pending_booked_confirm_109": [{"customer_name": "Ali"}],
                     "edit_rem_109_photo_1.jpg": True,
                     "edit_upload_ver_109": 1,
                     "admin_agent": "Hamza",
@@ -832,8 +846,16 @@ def main() -> int:
             and "Read-only: ID #" in admin_latest
             and "Save Changes" in admin_latest
             and "edit_rem_" in admin_latest
+            and "edit_status_" in admin_latest
+            and "edit_zameen_" in admin_latest
+            and "edit_pending_booked_confirm_" in admin_latest
+            and "confirm_booked_with_viewings=confirm_with_viewings" in admin_latest
+            and "Confirm: Mark as Booked" in admin_latest
             and "active_edit_prop_dialog" not in ss_after_clear
             and "edit_price_109" not in ss_after_clear
+            and "edit_status_109" not in ss_after_clear
+            and "edit_zameen_109" not in ss_after_clear
+            and "edit_pending_booked_confirm_109" not in ss_after_clear
             and "edit_rem_109_photo_1.jpg" not in ss_after_clear
             and ss_after_clear.get("edit_upload_ver_109") == 2
             and ss_after_clear.get("admin_agent") == "Hamza",
@@ -956,6 +978,7 @@ def main() -> int:
                     "add_prop_submit_token": "abc123",
                     "add_prop_price": "50000000",
                     "add_prop_area": "Clifton",
+                    "add_prop_zameen": "https://www.zameen.com/Property/add.html",
                     "add_upload_ver": 0,
                     "admin_agent": "Hamza",
                 }
@@ -976,17 +999,161 @@ def main() -> int:
             and "on_dismiss=_clear_add_prop_dialog" in admin_latest
             and "add_property_by_agent(" in admin_latest
             and "add_prop_submit_token" in admin_latest
+            and "add_prop_zameen" in admin_latest
             and "active_add_prop_dialog" not in ss_add_after
             and "add_prop_submit_token" not in ss_add_after
             and "add_prop_price" not in ss_add_after
+            and "add_prop_zameen" not in ss_add_after
             and ss_add_after.get("add_upload_ver") == 1
             and ss_add_after.get("admin_agent") == "Hamza",
+        )
+
+        # 30. Status available -> booked (no viewings) logs old->new & rejects invalid/unauthorized
+        res_bad_stat = listings.update_property_by_agent(
+            "Hamza", added_pid1, 58000000, 5, 5, 4500, status="pending"
+        )
+        res_out_stat = listings.update_property_by_agent(
+            "Saad", added_pid1, 58000000, 5, 5, 4500, status="booked"
+        )
+        res_mark_booked_no_v = listings.update_property_by_agent(
+            "Hamza", added_pid1, 58000000, 5, 5, 4500, status="booked"
+        )
+        log_after_stat = listings.PROPERTY_EDITS_LOG.read_text(encoding="utf-8")
+        check(
+            "Status update to booked without viewings succeeds, logs status=available->booked, and blocks invalid/out-of-area",
+            res_bad_stat["status"] == "error"
+            and res_out_stat["status"] == "error"
+            and res_mark_booked_no_v["status"] == "success"
+            and f"property_id={added_pid1}" in log_after_stat
+            and "status=available->booked" in log_after_stat,
+        )
+
+        # 31. Marking booked WITH upcoming viewings returns confirm_needed, and confirmation preserves all viewings
+        agent.ensure_slots(14)
+        hamza_free_slot = next(
+            s for s in agent.load_slots()
+            if s.get("agent_name", "").strip() == "Hamza"
+            and s.get("status", "").strip().lower() == "free"
+            and datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M") > datetime.now()
+        )
+        future_vt = f"{hamza_free_slot['date'].strip()} {hamza_free_slot['time'].strip()}"
+        book_pre_res = agent.book_viewing("Ali Raza", added_pid2, future_vt, dry_run=False)
+        pre_booked_bid = book_pre_res.get("booking_id", "")
+        csv_hash_before_confirm = _sha256_file(agent.PROPERTIES_CSV)
+        res_need_confirm = listings.update_property_by_agent(
+            "Hamza", added_pid2, 160000, 3, 2, 1400, status="booked", confirm_booked_with_viewings=False
+        )
+        csv_hash_after_need_confirm = _sha256_file(agent.PROPERTIES_CSV)
+        res_confirmed_booked = listings.update_property_by_agent(
+            "Hamza", added_pid2, 160000, 3, 2, 1400, status="booked", confirm_booked_with_viewings=True
+        )
+        viewings_after_mark = agent.load_viewings()
+        slot_after_mark = next(
+            s for s in agent.load_slots()
+            if s.get("agent_name", "").strip() == "Hamza"
+            and s.get("date", "").strip() == hamza_free_slot["date"].strip()
+            and s.get("time", "").strip() == hamza_free_slot["time"].strip()
+        )
+        check(
+            "Marking booked with upcoming viewings requires confirmation and keeps existing viewings intact",
+            book_pre_res["status"] == "success"
+            and res_need_confirm["status"] == "confirm_needed"
+            and len(res_need_confirm.get("upcoming_viewings", [])) == 1
+            and res_need_confirm["upcoming_viewings"][0]["customer_name"] == "Ali Raza"
+            and csv_hash_after_need_confirm == csv_hash_before_confirm
+            and res_confirmed_booked["status"] == "success"
+            and slot_after_mark["status"] == "booked"
+            and slot_after_mark["customer_name"] == "Ali Raza"
+            and any(v.get("booking_id") == pre_booked_bid and v.get("status") == "booked" for v in viewings_after_mark),
+        )
+
+        # 32. Booked property never appears in searches, cards, chat, Slack, or MCP and cannot be booked
+        collect_cards_fn = vis_ns["_collect_buyer_cards"]
+        gen_search_booked = agent.search_properties(area="Clifton", listing="rent")
+        id_search_booked = agent.search_properties(property_id=added_pid2)
+        mcp_search_booked = desk_server.desk_search_properties(area="Clifton", listing="rent")
+        cards_gen_booked = collect_cards_fn({"tools": [{"name": "search_properties", "result": gen_search_booked}]})
+        cards_id_booked = collect_cards_fn({"tools": [{"name": "search_properties", "result": id_search_booked}]})
+
+        # Pick another free slot so slot availability doesn't mask property-booked rejection
+        next_free_slot = next(
+            s for s in agent.load_slots()
+            if s.get("agent_name", "").strip() == "Hamza"
+            and s.get("status", "").strip().lower() == "free"
+            and datetime.strptime(f"{s['date'].strip()} {s['time'].strip()}", "%Y-%m-%d %H:%M") > datetime.now()
+        )
+        next_vt = f"{next_free_slot['date'].strip()} {next_free_slot['time'].strip()}"
+        dry_book_blocked = agent.book_viewing("Sana Tariq", added_pid2, next_vt, dry_run=True)
+        real_book_blocked = agent.book_viewing("Sana Tariq", added_pid2, next_vt, dry_run=False)
+        mcp_book_blocked = desk_server.desk_book_viewing("Sana Tariq", added_pid2, next_vt, dry_run=True)
+
+        # Restoring status -> available brings property back to search, cards, MCP, and booking
+        res_reavail = listings.update_property_by_agent(
+            "Hamza", added_pid2, 160000, 3, 2, 1400, status="available"
+        )
+        gen_search_avail = agent.search_properties(area="Clifton", listing="rent")
+        mcp_search_avail = desk_server.desk_search_properties(area="Clifton", listing="rent")
+        cards_avail = collect_cards_fn({"tools": [{"name": "search_properties", "result": gen_search_avail}]})
+        dry_book_avail = agent.book_viewing("Sana Tariq", added_pid2, next_vt, dry_run=True)
+        check(
+            "Booked property stays hidden from search/cards/MCP and cannot be booked until set back to available",
+            all(str(p["property_id"]) != added_pid2 for p in gen_search_booked["properties"])
+            and all(str(p["property_id"]) != added_pid2 for p in mcp_search_booked.get("properties", []))
+            and all(str(p["property_id"]) != added_pid2 for p in id_search_booked["similar_available"])
+            and all(str(p["property_id"]) != added_pid2 for p in cards_gen_booked)
+            and all(str(p["property_id"]) != added_pid2 for p in cards_id_booked)
+            and dry_book_blocked["status"] == "error"
+            and real_book_blocked["status"] == "error"
+            and mcp_book_blocked["status"] == "error"
+            and res_reavail["status"] == "success"
+            and any(str(p["property_id"]) == added_pid2 for p in gen_search_avail["properties"])
+            and any(str(p["property_id"]) == added_pid2 for p in mcp_search_avail.get("properties", []))
+            and any(str(p["property_id"]) == added_pid2 for p in cards_avail)
+            and dry_book_avail["status"] == "needs_confirmation",
+        )
+
+        # 33. Zameen.com URL validation on Add & Edit (only https zameen.com, invalid not cached, clearable)
+        z_bad_http = listings.add_property_by_agent(
+            "Hamza", "sale", "flat", "Clifton", 25000000, 1600, 3, 3,
+            listing_url="http://www.zameen.com/Property/bad-1", submit_token="tok_z_retry"
+        )
+        z_bad_domain = listings.add_property_by_agent(
+            "Hamza", "sale", "flat", "Clifton", 25000000, 1600, 3, 3,
+            listing_url="https://example.com/zameen.com", submit_token="tok_z_retry"
+        )
+        z_good_add = listings.add_property_by_agent(
+            "Hamza", "sale", "flat", "Clifton", 25000000, 1600, 3, 3,
+            listing_url="https://www.zameen.com/Property/clifton-good-123.html", submit_token="tok_z_retry"
+        )
+        z_pid = z_good_add.get("property_id", "")
+        z_prop_added = agent.search_properties(property_id=z_pid)["properties"][0]
+        z_edit_bad = listings.update_property_by_agent(
+            "Hamza", z_pid, 25000000, 3, 3, 1600, listing_url="https://evilzameen.com/bad"
+        )
+        z_edit_clear = listings.update_property_by_agent(
+            "Hamza", z_pid, 25000000, 3, 3, 1600, listing_url=""
+        )
+        z_prop_cleared = agent.search_properties(property_id=z_pid)["properties"][0]
+        check(
+            "Zameen URL allows only https zameen.com on Add & Edit, invalid fails un-cached, and Edit can clear it",
+            z_bad_http["status"] == "error"
+            and z_bad_domain["status"] == "error"
+            and z_good_add["status"] == "success"
+            and z_fn(z_prop_added.get("listing_url", "")) is True
+            and z_edit_bad["status"] == "error"
+            and z_edit_clear["status"] == "success"
+            and z_prop_cleared.get("listing_url", "") == ""
+            and z_fn(z_prop_cleared.get("listing_url", "")) is False
+            and "listing_url=cleared" in listings.PROPERTY_EDITS_LOG.read_text(encoding="utf-8"),
         )
 
     finally:
         agent.PROPERTIES_CSV = orig_props
         agent.AGENTS_CSV = orig_agents
         agent.AGENT_SLOTS_CSV = orig_slots
+        agent.VIEWINGS_CSV = orig_viewings
+        agent.STAFF_ALERTS_LOG = orig_alerts
+        guards.GUARD_LOG_FILE = orig_guard_log
         listings.LISTINGS_DATA_DIR = orig_data_dir
         listings.PENDING_LISTINGS_CSV = orig_pending
         listings.LISTING_OWNERS_CSV = orig_owners

@@ -929,7 +929,16 @@ def _clear_edit_prop_dialog() -> None:
     """Close Edit Property dialog and clear all property-edit widget state so stale values never leak."""
     st.session_state.pop("active_edit_prop_dialog", None)
     for k in list(st.session_state.keys()):
-        if k.startswith(("edit_price_", "edit_beds_", "edit_baths_", "edit_size_", "edit_rem_")):
+        if k.startswith((
+            "edit_price_",
+            "edit_beds_",
+            "edit_baths_",
+            "edit_size_",
+            "edit_status_",
+            "edit_zameen_",
+            "edit_pending_booked_confirm_",
+            "edit_rem_",
+        )):
             st.session_state.pop(k, None)
         elif k.startswith("edit_upload_ver_"):
             st.session_state[k] = int(st.session_state.get(k, 0)) + 1
@@ -947,6 +956,7 @@ def _clear_add_prop_dialog() -> None:
         "add_prop_size",
         "add_prop_beds",
         "add_prop_baths",
+        "add_prop_zameen",
     ):
         st.session_state.pop(k, None)
     st.session_state["add_upload_ver"] = int(st.session_state.get("add_upload_ver", 0)) + 1
@@ -993,6 +1003,11 @@ def _render_add_property_dialog(agent_name: str, areas: List[str]) -> None:
         bath_hint = "0+ allowed for plots" if str(type_val).lower() == "plot" else "1+ required"
         st.text_input(f"Bathrooms ({bath_hint}) *", key="add_prop_baths")
 
+    st.text_input(
+        "Zameen.com URL (optional, https://www.zameen.com/...)",
+        key="add_prop_zameen",
+    )
+
     add_up_ver = int(st.session_state.get("add_upload_ver", 0))
     uploaded_photos = st.file_uploader(
         "Photos (optional, JPG/PNG only, max 5 MB each, up to 6 total)",
@@ -1021,6 +1036,7 @@ def _render_add_property_dialog(agent_name: str, areas: List[str]) -> None:
                 bathrooms=st.session_state.get("add_prop_baths", ""),
                 photos=new_items,
                 submit_token=st.session_state.get("add_prop_submit_token"),
+                listing_url=st.session_state.get("add_prop_zameen", ""),
             )
             if res.get("status") == "success":
                 _clear_add_prop_dialog()
@@ -1069,6 +1085,9 @@ def _render_edit_property_dialog(agent_name: str, my_props: List[Dict[str, Any]]
     beds_key = f"edit_beds_{epid}"
     baths_key = f"edit_baths_{epid}"
     size_key = f"edit_size_{epid}"
+    status_key = f"edit_status_{epid}"
+    zameen_key = f"edit_zameen_{epid}"
+    confirm_key = f"edit_pending_booked_confirm_{epid}"
     if price_key not in st.session_state:
         st.session_state[price_key] = str(edit_prop.get("price_pkr", "") or "")
     if beds_key not in st.session_state:
@@ -1079,16 +1098,30 @@ def _render_edit_property_dialog(agent_name: str, my_props: List[Dict[str, Any]]
     if size_key not in st.session_state:
         raw_size = edit_prop.get("size_sqft", "")
         st.session_state[size_key] = "" if raw_size in (None, "") else str(raw_size)
+    if status_key not in st.session_state:
+        st.session_state[status_key] = ro_status if ro_status in ("available", "booked") else "available"
+    if zameen_key not in st.session_state:
+        st.session_state[zameen_key] = str(edit_prop.get("listing_url", "") or "")
 
     f1, f2 = st.columns(2)
     with f1:
         st.text_input("Price (PKR) *", key=price_key)
         bath_help = "Optional if currently blank; 0 allowed for plots" if ro_type == "plot" else "Optional if currently blank; 1+ when entered"
         st.text_input(f"Bathrooms ({bath_help})", key=baths_key)
+        st.selectbox(
+            "Status *",
+            ["available", "booked"],
+            format_func=lambda s: s.title(),
+            key=status_key,
+        )
     with f2:
         bed_label = "Bedrooms (0+ for plots)" if ro_type == "plot" else "Bedrooms (1+)"
         st.text_input(bed_label, key=beds_key)
         st.text_input("Size (sq ft, optional if currently blank)", key=size_key)
+        st.text_input(
+            "Zameen.com URL (optional, https://www.zameen.com/...)",
+            key=zameen_key,
+        )
 
     photo_entries = list_property_photo_entries(edit_prop)
     if photo_entries:
@@ -1112,38 +1145,64 @@ def _render_edit_property_dialog(agent_name: str, my_props: List[Dict[str, Any]]
         key=f"edit_upload_{epid}_{up_ver}",
     )
 
+    def _submit_edit(confirm_with_viewings: bool) -> None:
+        rem_names = [
+            p_entry["filename"]
+            for p_entry in photo_entries
+            if st.session_state.get(f"edit_rem_{epid}_{p_entry['filename']}", False)
+        ]
+        new_items = [
+            {"name": up_f.name, "data": up_f.getvalue()}
+            for up_f in (uploaded_photos or [])
+        ]
+        res = update_property_by_agent(
+            agent_name=agent_name,
+            property_id=epid,
+            price_pkr=st.session_state.get(price_key, ""),
+            bedrooms=st.session_state.get(beds_key, ""),
+            bathrooms=st.session_state.get(baths_key, ""),
+            size_sqft=st.session_state.get(size_key, ""),
+            new_photos=new_items,
+            remove_photo_names=rem_names,
+            status=st.session_state.get(status_key, ro_status),
+            listing_url=st.session_state.get(zameen_key, ""),
+            confirm_booked_with_viewings=confirm_with_viewings,
+        )
+        if res.get("status") == "success":
+            _clear_edit_prop_dialog()
+            st.session_state["agent_prop_edit_notice"] = res.get("message", f"Updated Property #{epid}.")
+            st.rerun()
+        elif res.get("status") == "confirm_needed":
+            st.session_state[confirm_key] = res.get("upcoming_viewings", [])
+        else:
+            st.session_state.pop(confirm_key, None)
+            st.error(res.get("message", "Could not update property."))
+
     save_col, cancel_col, _ = st.columns([1.5, 1.1, 4.4])
     with save_col:
         if st.button("Save Changes", type="primary", key=f"edit_save_{epid}", use_container_width=True):
-            rem_names = [
-                p_entry["filename"]
-                for p_entry in photo_entries
-                if st.session_state.get(f"edit_rem_{epid}_{p_entry['filename']}", False)
-            ]
-            new_items = [
-                {"name": up_f.name, "data": up_f.getvalue()}
-                for up_f in (uploaded_photos or [])
-            ]
-            res = update_property_by_agent(
-                agent_name=agent_name,
-                property_id=epid,
-                price_pkr=st.session_state.get(price_key, ""),
-                bedrooms=st.session_state.get(beds_key, ""),
-                bathrooms=st.session_state.get(baths_key, ""),
-                size_sqft=st.session_state.get(size_key, ""),
-                new_photos=new_items,
-                remove_photo_names=rem_names,
-            )
-            if res.get("status") == "success":
-                _clear_edit_prop_dialog()
-                st.session_state["agent_prop_edit_notice"] = res.get("message", f"Updated Property #{epid}.")
-                st.rerun()
-            else:
-                st.error(res.get("message", "Could not update property."))
+            _submit_edit(confirm_with_viewings=False)
     with cancel_col:
         if st.button("Close", key=f"edit_close_{epid}", use_container_width=True):
             _clear_edit_prop_dialog()
             st.rerun()
+
+    pending_viewings = st.session_state.get(confirm_key)
+    if pending_viewings and st.session_state.get(status_key) == "booked":
+        lines = [
+            f"- **{uv.get('customer_name', '')}** · {uv.get('viewing_time', '')} (Agent: {uv.get('agent_name', '')})"
+            for uv in pending_viewings
+        ]
+        st.warning(
+            f"Property #{epid} has **{len(pending_viewings)} upcoming viewing(s)**:\n\n"
+            + "\n".join(lines)
+            + "\n\nMarking this property as **Booked** will hide it from new searches and block new viewings, "
+            "**and existing upcoming viewings will NOT be cancelled.**"
+        )
+        conf_col, _ = st.columns([2.2, 4.8])
+        with conf_col:
+            if st.button("Confirm: Mark as Booked", type="primary", key=f"edit_confirm_booked_{epid}", use_container_width=True):
+                _submit_edit(confirm_with_viewings=True)
 
 
 def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
