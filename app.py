@@ -946,7 +946,23 @@ st.markdown(
         margin: 0 !important;
         padding: 0 !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+    /* Streamlit 1.67 renders st.container(border=True) as stVerticalBlock inside stLayoutWrapper */
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) {
+        align-items: stretch !important;
+    }
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"] {
+        display: flex !important;
+        flex-direction: column !important;
+        align-self: stretch !important;
+    }
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"],
+    [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"]:has(.pt-buyer-card-marker) {
+        flex: 1 1 auto !important;
+        height: 100% !important;
+        display: flex !important;
+        flex-direction: column !important;
+    }
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) {
         background: #FFFFFF !important;
         border: 1px solid #E3E7ED !important;
         border-top: 3px solid #B08D57 !important;
@@ -955,15 +971,13 @@ st.markdown(
         margin: 6px 0 !important;
         overflow: hidden !important;
         box-shadow: 0 4px 16px rgba(15, 42, 74, 0.06) !important;
+        flex: 1 1 auto !important;
         height: 100% !important;
         display: flex !important;
         flex-direction: column !important;
-        justify-content: space-between !important;
-    }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) > div > [data-testid="stVerticalBlock"] {
         gap: 0.5rem !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) [data-testid="stMarkdownContainer"] {
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) [data-testid="stMarkdownContainer"] {
         width: 100% !important;
     }
     @media (min-width: 701px) {
@@ -1097,7 +1111,7 @@ st.markdown(
         margin: 0;
         box-sizing: border-box;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button {
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button {
         min-height: 40px !important;
         height: auto !important;
         padding: 6px 10px !important;
@@ -1107,15 +1121,18 @@ st.markdown(
         word-break: normal !important;
         line-height: 1.25 !important;
     }
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button [data-testid="stMarkdownContainer"],
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button p,
-    [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) button span {
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button [data-testid="stMarkdownContainer"],
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button p,
+    [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) button span {
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: clip !important;
         word-break: normal !important;
         line-height: 1.25 !important;
         margin: 0 !important;
+    }
+    [data-testid="stElementContainer"]:has(.pt-zameen-wrap) {
+        margin-top: auto !important;
     }
     .pt-zameen-wrap {
         text-align: center;
@@ -1168,8 +1185,11 @@ st.markdown(
             flex: 1 1 100% !important;
             min-width: 0 !important;
         }
-        [data-testid="stVerticalBlockBorderWrapper"]:has(.pt-buyer-card-marker) {
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"],
+        [data-testid="stMain"] [data-testid="stHorizontalBlock"]:has(.pt-buyer-card-marker):not(:has([data-testid="stHorizontalBlock"])) > [data-testid="stColumn"]:has(.pt-buyer-card-marker) > [data-testid="stVerticalBlock"] > [data-testid="stLayoutWrapper"]:has(.pt-buyer-card-marker),
+        [data-testid="stVerticalBlock"]:has(> [data-testid="stElementContainer"] .pt-buyer-card-marker) {
             height: auto !important;
+            flex: none !important;
         }
         .pt-card-meta-block { min-height: auto; }
         .pt-card-price { font-size: 1.06rem; }
