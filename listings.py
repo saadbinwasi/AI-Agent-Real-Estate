@@ -20,6 +20,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
+from urllib.parse import urlparse
 
 try:
     import fcntl
@@ -62,6 +63,7 @@ OWNER_FIELDNAMES = [
 
 ALLOWED_LISTINGS = ("rent", "sale")
 ALLOWED_TYPES = ("flat", "house", "portion", "plot")
+ALLOWED_PROPERTY_STATUSES = ("available", "booked")
 ALLOWED_EXTENSIONS = {".jpg", ".jpeg", ".png"}
 ALLOWED_PIL_FORMATS = {"JPEG", "PNG"}
 
@@ -814,6 +816,60 @@ def _append_property_edit_log(
         f.flush()
 
 
+def validate_zameen_url(url: Any) -> Tuple[str, Optional[str]]:
+    """
+    Validate an optional Zameen.com URL.
+    Blank values return ('', None) so agents can clear an existing link.
+    Non-blank values must be https:// links on zameen.com or a subdomain.
+    """
+    raw = str(url if url is not None else "").strip()
+    if not raw:
+        return "", None
+    if any(ch.isspace() for ch in raw):
+        return "", "Zameen.com URL must be a valid https link on zameen.com (no spaces)."
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return "", "Zameen.com URL must be a valid https link on zameen.com (or leave blank)."
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() == "https" and (host == "zameen.com" or host.endswith(".zameen.com")):
+        return raw, None
+    return "", "Zameen.com URL must be an https link on zameen.com (or leave blank)."
+
+
+def find_upcoming_viewings_for_property(property_id: str) -> List[Dict[str, str]]:
+    """Return future booked viewings for property_id sorted chronologically (never modifies slots)."""
+    clean_pid = str(property_id or "").strip()
+    if not clean_pid:
+        return []
+    now = datetime.now()
+    items: List[Tuple[datetime, Dict[str, str]]] = []
+    for s in agent.load_slots():
+        if str(s.get("property_id", "")).strip() != clean_pid:
+            continue
+        if str(s.get("status", "")).strip().lower() != "booked":
+            continue
+        d_str = str(s.get("date", "")).strip()
+        t_str = str(s.get("time", "")).strip()
+        try:
+            dt = datetime.strptime(f"{d_str} {t_str}", "%Y-%m-%d %H:%M")
+        except ValueError:
+            continue
+        if dt > now:
+            items.append((
+                dt,
+                {
+                    "customer_name": str(s.get("customer_name", "")).strip(),
+                    "viewing_time": agent.format_viewing_time(dt),
+                    "agent_name": str(s.get("agent_name", "")).strip(),
+                    "date": d_str,
+                    "time": t_str,
+                },
+            ))
+    items.sort(key=lambda pair: pair[0])
+    return [row for _, row in items]
+
+
 def update_property_by_agent(
     agent_name: str,
     property_id: str,
@@ -823,6 +879,9 @@ def update_property_by_agent(
     size_sqft: Any = "",
     new_photos: Optional[Iterable[Any]] = None,
     remove_photo_names: Optional[Iterable[str]] = None,
+    status: Optional[str] = None,
+    listing_url: Optional[str] = None,
+    confirm_booked_with_viewings: bool = False,
 ) -> Dict[str, Any]:
     """
     Validate and save agent edits to a property in their assigned areas (price, bedrooms,
@@ -912,6 +971,22 @@ def update_property_by_agent(
                 return {"status": "error", "message": err or "Size (sq ft) must be greater than 0."}
             size_val = parsed_size
 
+        old_status = str(target.get("status", "available") or "available").strip().lower()
+        if status is not None:
+            new_status = str(status).strip().lower()
+            if new_status not in ALLOWED_PROPERTY_STATUSES:
+                return {"status": "error", "message": "Status must be 'available' or 'booked'."}
+        else:
+            new_status = old_status
+
+        old_url = str(target.get("listing_url", "") or "").strip()
+        if listing_url is not None:
+            new_url, url_err = validate_zameen_url(listing_url)
+            if url_err:
+                return {"status": "error", "message": url_err}
+        else:
+            new_url = old_url
+
         folder_id = _resolve_photo_folder_id(target)
         target_dir = UPLOADS_DIR / folder_id if folder_id else None
         existing_entries = list_property_photo_entries(target)
@@ -952,6 +1027,19 @@ def update_property_by_agent(
             if photo_err or prepared_new is None:
                 return {"status": "error", "message": photo_err or "Invalid photos."}
 
+        if new_status == "booked" and old_status != "booked" and not confirm_booked_with_viewings:
+            upcoming_viewings = find_upcoming_viewings_for_property(clean_pid)
+            if upcoming_viewings:
+                return {
+                    "status": "confirm_needed",
+                    "property_id": clean_pid,
+                    "upcoming_viewings": upcoming_viewings,
+                    "message": (
+                        f"Property #{clean_pid} has {len(upcoming_viewings)} upcoming viewing(s). "
+                        "Please confirm marking it as booked (existing viewings will not be cancelled)."
+                    ),
+                }
+
         if target_dir is not None:
             if prepared_new:
                 target_dir.mkdir(parents=True, exist_ok=True)
@@ -987,6 +1075,10 @@ def update_property_by_agent(
             changes["bathrooms"] = f"{orig_bath_raw or 'blank'}->{bath_val if bath_val != '' else 'blank'}"
         if orig_size_raw != str(size_val):
             changes["size_sqft"] = f"{orig_size_raw or 'blank'}->{size_val if size_val != '' else 'blank'}"
+        if old_status != new_status:
+            changes["status"] = f"{old_status}->{new_status}"
+        if old_url != new_url:
+            changes["listing_url"] = (new_url if new_url else "cleared")
         if prepared_new:
             changes["photos_added"] = str(len(prepared_new))
         if removed_names:
@@ -998,6 +1090,8 @@ def update_property_by_agent(
         target["bedrooms"] = bed_val
         target["bathrooms"] = bath_val
         target["size_sqft"] = size_val
+        target["status"] = new_status
+        target["listing_url"] = new_url
         agent.save_properties(props)
 
         _append_property_edit_log(
@@ -1027,6 +1121,7 @@ def add_property_by_agent(
     bathrooms: Any,
     photos: Optional[Iterable[Any]] = None,
     submit_token: Optional[str] = None,
+    listing_url: str = "",
 ) -> Dict[str, Any]:
     """
     Validate and directly publish a new property added by an active agent for one of their
@@ -1064,6 +1159,10 @@ def add_property_by_agent(
                 "message": "You do not have permission to add properties outside your assigned areas.",
             }
 
+        clean_url, url_err = validate_zameen_url(listing_url)
+        if url_err:
+            return {"status": "error", "message": url_err}
+
         photo_items = list(photos or [])
         prepared_photos: List[Dict[str, Any]] = []
         if photo_items:
@@ -1088,6 +1187,7 @@ def add_property_by_agent(
                 str(clean_fields["size_sqft"]),
                 str(clean_fields["bedrooms"]),
                 str(clean_fields["bathrooms"]),
+                clean_url,
                 ",".join(p["sha256"] for p in prepared_photos),
             ])
             once_key = f"agent_prop_add:{hashlib.sha256(fp_src.encode('utf-8')).hexdigest()}"
@@ -1111,27 +1211,30 @@ def add_property_by_agent(
                 "bedrooms": clean_fields["bedrooms"],
                 "price_pkr": clean_fields["price_pkr"],
                 "status": "available",
-                "listing_url": "",
+                "listing_url": clean_url,
                 "size_sqft": clean_fields["size_sqft"],
                 "bathrooms": clean_fields["bathrooms"],
                 "listing_id": "",
             })
             agent.save_properties(props)
 
+            add_log_changes = {
+                "action": "added",
+                "listing": clean_fields["listing"],
+                "type": clean_fields["type"],
+                "price_pkr": str(clean_fields["price_pkr"]),
+                "size_sqft": str(clean_fields["size_sqft"]),
+                "bedrooms": str(clean_fields["bedrooms"]),
+                "bathrooms": str(clean_fields["bathrooms"]),
+                "photos_added": str(len(prepared_photos)),
+            }
+            if clean_url:
+                add_log_changes["listing_url"] = clean_url
             _append_property_edit_log(
                 agent_name=str(agent_row.get("agent_name", clean_agent)),
                 property_id=new_pid,
                 area=clean_fields["area"],
-                changes={
-                    "action": "added",
-                    "listing": clean_fields["listing"],
-                    "type": clean_fields["type"],
-                    "price_pkr": str(clean_fields["price_pkr"]),
-                    "size_sqft": str(clean_fields["size_sqft"]),
-                    "bedrooms": str(clean_fields["bedrooms"]),
-                    "bathrooms": str(clean_fields["bathrooms"]),
-                    "photos_added": str(len(prepared_photos)),
-                },
+                changes=add_log_changes,
             )
 
             return {
