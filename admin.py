@@ -73,6 +73,20 @@ from listings import (
     reject_listing,
     update_property_by_agent,
 )
+from ai_usage import (
+    EXCHANGE_RATE_ATTRIBUTION_URL,
+    clear_manual_exchange_rate,
+    format_chat_usage_badge,
+    format_cost_display,
+    format_tokens_display,
+    load_pricing_config,
+    now_karachi,
+    resolve_usd_to_pkr,
+    set_manual_exchange_rate,
+    summarize_agent_usage,
+    summarize_chat_usage,
+    summarize_super_admin_usage,
+)
 import guards
 
 load_dotenv(BASE_DIR / ".env")
@@ -589,6 +603,7 @@ def render_chat_card(
     state: str,
     selected: bool,
     is_general: bool = False,
+    usage_info: Optional[Dict[str, Any]] = None,
 ) -> str:
     tags = ""
     if state == "new":
@@ -603,16 +618,19 @@ def render_chat_card(
         tags += '<span class="tag tag-err">AI error</span>'
     props = ", ".join("P" + esc(p) for p in chat.get("properties", [])) or "no property yet"
     n = int(chat.get("message_count", 0))
+    usage_badge = format_chat_usage_badge(usage_info)
+    usage_line = f'{esc(usage_badge["tokens_text"])} &middot; {esc(usage_badge["cost_text"])}'
     classes = "chat-card" + (" fresh" if state != "read" else "") + (" sel" if selected else "")
     return (
         f'<div class="{classes}"><div class="chat-name">{esc(chat_title(chat))}{tags}</div>'
         f'<div class="chat-meta"><span class="chat-id">{esc(chat.get("chat_id", ""))}</span>'
         f'{n} message{"s" if n != 1 else ""} &middot; {props}</div>'
-        f'<div class="chat-meta">Last activity {esc(short_time(chat.get("last_activity", "")))}</div></div>'
+        f'<div class="chat-meta">Last activity {esc(short_time(chat.get("last_activity", "")))}</div>'
+        f'<div class="chat-meta">AI Usage: {usage_line}</div></div>'
     )
 
 
-def render_transcript(chat: Dict[str, Any]) -> None:
+def render_transcript(chat: Dict[str, Any], usage_info: Optional[Dict[str, Any]] = None) -> None:
     """One person's whole conversation, top to bottom."""
     who = chat_title(chat)
     chips = ""
@@ -623,12 +641,15 @@ def render_transcript(chat: Dict[str, Any]) -> None:
             f'{esc(a.get("kind", ""))}{" (failed)" if not good else ""} &middot; P{esc(a.get("property_id", ""))}</span>'
         )
     props = ", ".join("#" + esc(p) for p in chat.get("properties", [])) or "none yet"
+    usage_badge = format_chat_usage_badge(usage_info)
     st.markdown(
         '<div class="chat-head">'
         f'<div class="chat-head-title">Conversation with {esc(who)}</div>'
         f'<div class="chat-meta"><span class="chat-id">{esc(chat.get("chat_id", ""))}</span>'
         f'started {esc(chat.get("started_at", ""))} &middot; {int(chat.get("message_count", 0))} messages</div>'
         f'<div class="chat-meta">Properties discussed: {props}</div>'
+        f'<div class="chat-meta">AI Usage: <b>{esc(usage_badge["tokens_text"])}</b> &middot; '
+        f'{esc(usage_badge["cost_text"])}</div>'
         + (f'<div style="margin-top:6px">{chips}</div>' if chips else "")
         + "</div>",
         unsafe_allow_html=True,
@@ -705,6 +726,8 @@ def render_conversations(agent_name: str, areas_text: Optional[str] = None) -> N
         return True
 
     shown = [c for c in chats if keep(c)]
+    rate_info = resolve_usd_to_pkr()
+    usage_by_chat = summarize_chat_usage(usd_to_pkr=rate_info.get("rate"))
     left, right = st.columns([1, 1.7], gap="medium")
 
     with left:
@@ -715,7 +738,10 @@ def render_conversations(agent_name: str, areas_text: Optional[str] = None) -> N
             for c in shown:
                 cid = c.get("chat_id", "")
                 is_gen = not chat_areas(c, prop_area_by_id)
-                st.markdown(render_chat_card(c, states[cid], cid == sel, is_general=is_gen), unsafe_allow_html=True)
+                st.markdown(
+                    render_chat_card(c, states[cid], cid == sel, is_general=is_gen, usage_info=usage_by_chat.get(cid)),
+                    unsafe_allow_html=True,
+                )
                 st.button(
                     "Open chat", key=f"open_{cid}", use_container_width=True,
                     on_click=open_chat, args=(agent_name, cid, allowed_areas),
@@ -724,7 +750,7 @@ def render_conversations(agent_name: str, areas_text: Optional[str] = None) -> N
     with right:
         with st.container(height=700, border=False):
             if sel in by_id:
-                render_transcript(by_id[sel])
+                render_transcript(by_id[sel], usage_info=usage_by_chat.get(sel))
             else:
                 empty_box("Pick a conversation on the left to read it.")
 
@@ -1329,7 +1355,7 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
     if st.session_state.get("agent_prop_edit_notice"):
         st.success(st.session_state.pop("agent_prop_edit_notice"))
 
-    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_pending_agent, tab_notif = st.tabs(
+    tab_book, tab_chats, tab_fu, tab_slots, tab_week, tab_props, tab_pending_agent, tab_ai_usage, tab_notif = st.tabs(
         [
             "Upcoming bookings",
             chat_label,
@@ -1338,6 +1364,7 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
             "Weekly schedule",
             f"My properties ({len(my_props)})",
             pending_label,
+            "AI Usage",
             notif_label,
         ]
     )
@@ -1558,6 +1585,9 @@ def render_dashboard(agent_name: str, agents: List[Dict[str, Any]]) -> None:
             show_no_active_agent_warnings=False,
         )
 
+    with tab_ai_usage:
+        _render_agent_ai_usage_tab(agent_name)
+
     if st.session_state.get("active_edit_prop_dialog"):
         _render_edit_property_dialog(agent_name, my_props)
     elif st.session_state.get("active_add_prop_dialog"):
@@ -1658,6 +1688,203 @@ def _render_pending_listing_cards(
                         st.rerun()
                     else:
                         st.error(res.get("message", "Could not reject listing."))
+
+
+def _rate_attribution_line(rate_info: Dict[str, Any]) -> str:
+    """Format ExchangeRate-API rate note and attribution link safely."""
+    rate_val = rate_info.get("rate")
+    rate_date = str(rate_info.get("date") or now_karachi().strftime("%Y-%m-%d"))
+    mode_tag = "Manual override" if rate_info.get("is_manual") else "Auto daily"
+    if rate_val is None:
+        rate_str = "rate unavailable"
+    else:
+        rate_str = f"{float(rate_val):,.2f}".rstrip("0").rstrip(".")
+        if "." not in rate_str and float(rate_val) % 1 != 0:
+            rate_str = f"{float(rate_val):.2f}"
+    return (
+        f"PKR approx. at rate {rate_str}, {rate_date} ({mode_tag}) · "
+        f"[Rates by ExchangeRate-API]({EXCHANGE_RATE_ATTRIBUTION_URL})"
+    )
+
+
+def _render_agent_ai_usage_tab(agent_name: str) -> None:
+    """Render AI Usage & Estimated Cost dashboard scoped strictly to this agent's attributed chats."""
+    rate_info = resolve_usd_to_pkr()
+    summary = summarize_agent_usage(agent_name, usd_to_pkr=rate_info.get("rate"))
+    started_at = summary.get("tracking_started_at")
+    started_txt = f"{started_at} (Asia/Karachi)" if started_at else "Tracking not started yet"
+
+    st.markdown(
+        '<div class="section-note">'
+        '<b>Estimated</b> Gemini AI token and cost usage for chats uniquely attributed to your areas. '
+        'Shared, multi-agent, or unassigned chats are excluded to prevent double-counting. '
+        f'<br><b>Tracking started:</b> {esc(started_txt)}'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(_rate_attribution_line(rate_info))
+
+    def _u_stat(label: str, val: str, sub: str) -> str:
+        return (
+            f'<div class="stat-card"><div class="stat-label">{esc(label)}</div>'
+            f'<div class="stat-value" style="font-size:1.3rem;">{esc(val)}</div>'
+            f'<div class="stat-sub">{esc(sub)}</div></div>'
+        )
+
+    today_b = summary["today"]
+    month_b = summary["this_month"]
+    avg_b = summary["avg_per_chat"]
+
+    t_usd, t_pkr = format_cost_display(today_b)
+    m_usd, m_pkr = format_cost_display(month_b)
+    if avg_b.get("has_unknown_cost") and int(summary["chat_count"]) > 0 and avg_b["usd"] == 0:
+        avg_val_txt = "cost unknown"
+        avg_sub_txt = f"{avg_b['tokens']:,.0f} avg tokens"
+    else:
+        avg_val_txt = f"Estimated ${avg_b['usd']:.4f}" if summary["chat_count"] else "$0.00"
+        avg_sub_txt = (
+            f"{avg_b['tokens']:,.0f} avg tokens · PKR {avg_b['pkr']:,.2f}"
+            if summary["chat_count"]
+            else "No attributed chats yet"
+        )
+
+    st.markdown(
+        '<div class="stat-grid">'
+        + _u_stat("Today", format_tokens_display(today_b), f"{t_usd} · {t_pkr}")
+        + _u_stat("This Month", format_tokens_display(month_b), f"{m_usd} · {m_pkr}")
+        + _u_stat("Number of Chats", str(summary["chat_count"]), "uniquely attributed chats")
+        + _u_stat("Average per Chat", avg_val_txt, avg_sub_txt)
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    st.markdown("#### Top 5 Most Costly Chats")
+    top_chats = summary.get("top_chats") or []
+    if not top_chats:
+        empty_box("No tracked AI usage for your attributed chats yet.")
+        return
+
+    top_rows = []
+    for ch in top_chats:
+        c_usd, c_pkr = format_cost_display(ch)
+        top_rows.append(
+            {
+                "Chat ID": ch.get("chat_id", ""),
+                "Last Activity (PKT)": ch.get("last_timestamp", ""),
+                "Tokens": format_tokens_display(ch),
+                "Estimated Cost (USD)": c_usd,
+                "Estimated Cost (PKR)": c_pkr,
+                "Models": ", ".join(ch.get("models") or []),
+            }
+        )
+    st.dataframe(top_rows, use_container_width=True, hide_index=True)
+
+
+def _render_super_admin_ai_usage_tab() -> None:
+    """Render owner-wide AI Usage dashboard with month filter, USD/PKR totals, and rate override."""
+    if st.session_state.get("super_admin_rate_notice"):
+        st.success(st.session_state.pop("super_admin_rate_notice"))
+
+    rate_info = resolve_usd_to_pkr()
+    all_summary = summarize_super_admin_usage(month="all", usd_to_pkr=rate_info.get("rate"))
+    started_at = all_summary.get("tracking_started_at")
+    started_txt = f"{started_at} (Asia/Karachi)" if started_at else "Tracking not started yet"
+    cur_month = now_karachi().strftime("%Y-%m")
+    month_choices = ["all"] + sorted({cur_month, *(all_summary.get("available_months") or [])}, reverse=True)
+
+    st.markdown(
+        '<div class="section-note">'
+        '<b>Estimated</b> Gemini API token and cost summary across all chats (single-agent + <b>Unassigned / Shared</b>). '
+        'No chat is counted twice. '
+        f'<br><b>Tracking started:</b> {esc(started_txt)}'
+        '</div>',
+        unsafe_allow_html=True,
+    )
+    st.caption(_rate_attribution_line(rate_info))
+
+    ctrl_m, ctrl_r, ctrl_save, ctrl_auto = st.columns([1.4, 1.4, 1.1, 1.2], vertical_alignment="bottom")
+    with ctrl_m:
+        sel_month = st.selectbox(
+            "Month (Asia/Karachi)",
+            month_choices,
+            format_func=lambda m: "All Months" if m == "all" else m,
+            key="sa_ai_usage_month",
+        )
+    with ctrl_r:
+        rate_default = str(rate_info.get("rate") or (load_pricing_config().get("usd_to_pkr") or ""))
+        manual_input = st.text_input("USD to PKR Rate", value=rate_default, key="sa_manual_fx_input")
+    with ctrl_save:
+        if st.button("Set Manual Rate", type="primary", key="sa_set_manual_fx", use_container_width=True):
+            res = set_manual_exchange_rate(manual_input)
+            if res.get("status") == "success":
+                st.session_state["super_admin_rate_notice"] = f"Manual USD to PKR rate set to {res['rate']}."
+                st.rerun()
+            else:
+                st.error(res.get("message", "Invalid USD to PKR rate."))
+    with ctrl_auto:
+        if st.button(
+            "Switch back to Auto",
+            type="secondary",
+            disabled=not bool(rate_info.get("is_manual")),
+            key="sa_clear_manual_fx",
+            use_container_width=True,
+        ):
+            res = clear_manual_exchange_rate()
+            if res.get("status") == "success":
+                st.session_state["super_admin_rate_notice"] = res.get("message", "Switched back to Auto rate.")
+                st.rerun()
+
+    sa_summary = summarize_super_admin_usage(month=sel_month, usd_to_pkr=rate_info.get("rate"))
+    totals = sa_summary["totals"]
+    tot_usd, tot_pkr = format_cost_display(totals)
+
+    def _sa_u_stat(label: str, val: str, sub: str) -> str:
+        return (
+            f'<div class="stat-card"><div class="stat-label">{esc(label)}</div>'
+            f'<div class="stat-value" style="font-size:1.3rem;">{esc(val)}</div>'
+            f'<div class="stat-sub">{esc(sub)}</div></div>'
+        )
+
+    st.markdown(
+        '<div class="stat-grid">'
+        + _sa_u_stat("Total Tokens", format_tokens_display(totals), f"{totals['calls']} tracked API call(s)")
+        + _sa_u_stat("Estimated Cost (USD)", tot_usd, "missing model rates marked unknown" if totals["has_unknown_cost"] else "based on configured rates")
+        + _sa_u_stat("Estimated Cost (PKR)", tot_pkr, f"at rate {rate_info.get('rate') or 'N/A'}")
+        + _sa_u_stat("Tracked Chats", str(totals["chat_count"]), "unique attributed chats")
+        + '</div>',
+        unsafe_allow_html=True,
+    )
+
+    table_rows = []
+    for row in sa_summary.get("rows") or []:
+        r_usd, r_pkr = format_cost_display(row)
+        table_rows.append(
+            {
+                "Agent / Category": row.get("owner", ""),
+                "Chats": int(row.get("chat_count", 0)),
+                "Calls": int(row.get("calls", 0)),
+                "Input Tokens": int(row.get("input_tokens", 0)),
+                "Output Tokens (incl. thinking)": int(row.get("output_tokens", 0)),
+                "Cached Tokens": int(row.get("cached_tokens", 0)),
+                "Total Tokens": format_tokens_display(row),
+                "Estimated Cost (USD)": r_usd,
+                "Estimated Cost (PKR)": r_pkr,
+            }
+        )
+    table_rows.append(
+        {
+            "Agent / Category": "Total (Matches Rows)",
+            "Chats": int(totals.get("chat_count", 0)),
+            "Calls": int(totals.get("calls", 0)),
+            "Input Tokens": int(totals.get("input_tokens", 0)),
+            "Output Tokens (incl. thinking)": int(totals.get("output_tokens", 0)),
+            "Cached Tokens": int(totals.get("cached_tokens", 0)),
+            "Total Tokens": format_tokens_display(totals),
+            "Estimated Cost (USD)": tot_usd,
+            "Estimated Cost (PKR)": tot_pkr,
+        }
+    )
+    st.dataframe(table_rows, use_container_width=True, hide_index=True)
 
 
 # ==============================================================================
@@ -1763,13 +1990,14 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
 
     pending_listings = load_pending_listings(status="pending", include_owner=True)
 
-    tab_overview, tab_add, tab_edit, tab_status, tab_pending = st.tabs(
+    tab_overview, tab_add, tab_edit, tab_status, tab_pending, tab_sa_ai_usage = st.tabs(
         [
             "All Agents Overview",
             "Add New Agent",
             "Edit Agent Details",
             "Activate / Deactivate",
             f"Pending Listings ({len(pending_listings)})",
+            "AI Usage",
         ]
     )
 
@@ -1890,6 +2118,9 @@ def render_super_admin_panel(agents: List[Dict[str, Any]]) -> None:
             notice_session_key="super_admin_notice",
             show_no_active_agent_warnings=True,
         )
+
+    with tab_sa_ai_usage:
+        _render_super_admin_ai_usage_tab()
 
 
 # ==============================================================================

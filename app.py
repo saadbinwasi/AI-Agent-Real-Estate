@@ -52,6 +52,7 @@ from chat_log import load_chat, new_chat_id, save_chat
 import durable
 import guards
 import listings
+import ai_usage
 from brain import (
     agent_tools,
     build_system_instruction,
@@ -2075,6 +2076,8 @@ def run_agent_turn(
     # Multi-turn resolution loop (up to 5 turns per user message)
     max_turns = 5
     turn_idx = 0
+    active_chat_id = str(st.session_state.get("chat_id") or "")
+    _usage_tok = ai_usage.enter_usage_context("web_chat", active_chat_id)
 
     while turn_idx < max_turns:
         turn_idx += 1
@@ -2087,6 +2090,8 @@ def run_agent_turn(
                     model=model_name,
                     contents=st.session_state.gemini_contents,
                     config=config,
+                    usage_source="web_chat",
+                    usage_chat_id=active_chat_id,
                 )
         except Exception as exc:
             # Rule 5: Fail kindly (print raw error to terminal only, never to customer)
@@ -2109,6 +2114,7 @@ def run_agent_turn(
                 "error": True,
                 "retry": True,
             })
+            ai_usage.exit_usage_context(_usage_tok)
             return
 
         function_calls = response.function_calls
@@ -2248,6 +2254,7 @@ def run_agent_turn(
                     "tools": turn_tools_recorded,
                     "is_staged": True,
                 })
+                ai_usage.exit_usage_context(_usage_tok)
                 return
 
             # Normal path: execute all function calls directly
@@ -2334,6 +2341,8 @@ def run_agent_turn(
                 "show_list_property_btn": _is_owner_listing_turn(last_u, clean_text, turn_tools_recorded),
             })
             break
+
+    ai_usage.exit_usage_context(_usage_tok)
 
 
 if st.session_state.get("pending_resume_checkpoint"):

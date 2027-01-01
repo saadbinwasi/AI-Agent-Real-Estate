@@ -19,6 +19,7 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 import guards
+import ai_usage
 
 # Import the tool implementations from agent.py
 from agent import (
@@ -545,6 +546,8 @@ def call_gemini_with_retry(
     config: types.GenerateContentConfig,
     max_retries: int = 5,
     initial_delay: float = 2.0,
+    usage_source: str = "",
+    usage_chat_id: str = "",
 ) -> Any:
     """
     Sends request to Gemini API with exponential backoff retry.
@@ -558,11 +561,19 @@ def call_gemini_with_retry(
 
     while True:
         try:
-            return client.models.generate_content(
+            resp = client.models.generate_content(
                 model=model,
                 contents=contents,
                 config=config,
             )
+            ai_usage.log_gemini_usage(
+                model=model,
+                response=resp,
+                source=usage_source,
+                chat_id=usage_chat_id,
+                is_embedding=False,
+            )
+            return resp
         except Exception as exc:
             err_text = str(exc)
             status_code = getattr(exc, "code", None)
@@ -667,12 +678,15 @@ def process_customer_message(
 
         try:
             # Call Gemini with retry logic
-            response = call_gemini_with_retry(
-                client=client,
-                model=model_name,
-                contents=contents,
-                config=config,
-            )
+            with ai_usage.usage_context("cli", ""):
+                response = call_gemini_with_retry(
+                    client=client,
+                    model=model_name,
+                    contents=contents,
+                    config=config,
+                    usage_source="cli",
+                    usage_chat_id="",
+                )
         except Exception as exc:
             if print_debug:
                 print(f"\n[System Error: Unable to reach Gemini: {exc}]")

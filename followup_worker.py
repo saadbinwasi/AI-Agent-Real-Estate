@@ -106,11 +106,14 @@ def generate_draft_with_gemini(
             temperature=0.2,
         )
         contents = [types.Content(role="user", parts=[types.Part.from_text(text=prompt_text)])]
+        fu_chat_id = str(chat.get("chat_id", "") or "").strip()
         response = brain.call_gemini_with_retry(
             client=client,
             model=GEMINI_MODEL,
             contents=contents,
             config=config,
+            usage_source="followup_worker",
+            usage_chat_id=fu_chat_id,
         )
         text = getattr(response, "text", None) or ""
         if not text and getattr(response, "candidates", None):
